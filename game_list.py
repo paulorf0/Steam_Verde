@@ -1,66 +1,94 @@
 import json
 
+PAGE_SIZE = 10
+GAMES_FILE = "jogos.json"
+
+# Sentinelas para as ações de navegação (não são links).
+_RESEARCH = object()
+_QUIT = object()
+
+
 def menu():
-    with open("jogos.json", "r", encoding="utf-8") as f:
+    with open(GAMES_FILE, "r", encoding="utf-8") as f:
         all_games = json.load(f)
 
-    option = input("Buscar apenas por jogos que tem opção fuckingFast? S/N    ")
-    if option == "S":
-        game_list = [game for game in all_games if game.get("fuckingfast")]
-    else:
-        game_list = all_games
-
-    print("Lista de Jogos Disponíveis para download. Selecione o número do jogo que deseja: ")
-    index = 0
-    while index < len(game_list):
-        for i in range(index, min(index + 10, len(game_list))):
-            print(f"{i+1}. {game_list[i]['nome']}")
-        key = input("Digite 's' para sair e tecle qualquer tecla para continuar: ")
-        if key == "s":
-            break
-        index += 10
-
-    option = input("\n 1. Buscar por número \n 2. Buscar por nome \n Digite: ")
-    game_link = ""
-    if option == "1":
-        try:
-            index = int(input("Digite o numero: "))
-            game_link = game_list[index-1]["link"]
-        except (ValueError, IndexError):
-            print("Número inválido.")
-            return False
-    elif option == "2":
-        name = input("Digite o nome: ")
-        game_link = search_by_name(game_list, name)
-    else:
-        print("Opção inválida.")
-        return False
-
-    return game_link
-
-def search_by_name(game_list, name):
     while True:
-        matching_games = []
-        for game in game_list:
-            if name.lower() in game["nome"].lower():
-                matching_games.append(game)
+        query = input(
+            "\nBuscar (Enter = todos · :ff = só FuckingFast · q = sair): "
+        ).strip()
 
-        if len(matching_games) == 0:
-            print(f'Nenhum jogo encontrado com "{name}". Tente novamente.')
-            name = input("Digite o nome: ")
+        if query.lower() == "q":
+            return False
+
+        only_ff = False
+        low = query.lower()
+        if low == ":ff" or low.startswith(":ff "):
+            only_ff = True
+            query = query[3:].strip()
+
+        term = query.lower()
+        results = [
+            game for game in all_games
+            if (not only_ff or game.get("fuckingfast"))
+            and term in game["nome"].lower()
+        ]
+
+        if not results:
+            print(f'Nenhum jogo encontrado para "{query}". Tente de novo.')
             continue
 
-        if len(matching_games) == 1:
-            return matching_games[0]["link"]
+        result = _browse(results)
+        if result is _RESEARCH:
+            continue
+        if result is _QUIT:
+            return False
+        return result  # link do jogo escolhido
 
-        for index, game in enumerate(matching_games):
-            print(f"{index+1}. {game['nome']}")
 
-        while True:
-            try:
-                choice = int(input("Digite o número do jogo: "))
-                if 1 <= choice <= len(matching_games):
-                    return matching_games[choice-1]["link"]
-                print("Número fora do intervalo. Tente novamente.")
-            except ValueError:
-                print("Entrada inválida. Digite um número.")
+def _browse(results):
+    """Mostra os resultados paginados e devolve o link escolhido,
+    ou _RESEARCH / _QUIT conforme a ação do usuário."""
+    total = len(results)
+    pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
+    page = 0
+
+    while True:
+        start = page * PAGE_SIZE
+        end = min(start + PAGE_SIZE, total)
+
+        print(f"\n{total} resultado(s) · página {page + 1}/{pages}")
+        for i in range(start, end):
+            tag = "[FF]" if results[i].get("fuckingfast") else "    "
+            print(f"  {i + 1:>4}. {tag} {results[i]['nome']}")
+
+        nav = []
+        if page + 1 < pages:
+            nav.append("[n] próxima")
+        if page > 0:
+            nav.append("[p] anterior")
+        nav += ["[/] nova busca", "[q] sair"]
+        choice = input("nº p/ baixar · " + " · ".join(nav) + " > ").strip().lower()
+
+        if choice == "q":
+            return _QUIT
+        if choice == "/":
+            return _RESEARCH
+        if choice == "n":
+            if page + 1 < pages:
+                page += 1
+            else:
+                print("Já está na última página.")
+            continue
+        if choice == "p":
+            if page > 0:
+                page -= 1
+            else:
+                print("Já está na primeira página.")
+            continue
+        if choice.isdigit():
+            num = int(choice)
+            if 1 <= num <= total:
+                return results[num - 1]["link"]
+            print("Número fora do intervalo.")
+            continue
+        print("Entrada inválida.")
