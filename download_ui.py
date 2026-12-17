@@ -38,6 +38,7 @@ class DownloadUI:
         self._finished = 0
         self._failed = 0
         self._warning = None
+        self._rate_note = None
         self._started_at = None
 
         self.progress = Progress(
@@ -63,6 +64,7 @@ class DownloadUI:
             f"[bold]{self.total_parts}[/] parte(s) · "
             f"[bold]{c['parallel_parts']}[/] ao mesmo tempo · "
             f"[bold]{c['connections_per_part']}[/] conexão(ões) por parte"
+            + (" · velocidade [bold]automática[/]" if c.get("auto_speed") else "")
             + (f" · limite [bold]{c['speed_limit_mb']} MB/s[/]" if c.get("speed_limit_mb") else "")
             + "\n"
             f"Destino: [bold]{c['dest_folder']}[/]\n"
@@ -129,6 +131,11 @@ class DownloadUI:
         if task is not None:
             self.progress.update(task, status=text)
 
+    def set_rate_note(self, text):
+        with self._lock:
+            self._rate_note = text
+            self._refresh_overall()
+
     def set_warning(self, text):
         with self._lock:
             self._warning = text
@@ -173,6 +180,8 @@ class DownloadUI:
         status = f"{active} baixando" if active else ""
         if self._failed:
             status += f" [red]{self._failed} falha(s)[/]"
+        if self._rate_note:
+            status += f" [cyan]{self._rate_note}[/]"
         if self._warning:
             status += f" [bold yellow]⚠ {self._warning}[/]"
         self.progress.update(self._overall, total=total, description=desc,

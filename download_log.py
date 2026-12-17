@@ -44,6 +44,8 @@ class Monitor:
         self._write_time = 0.0
         self._write_max = 0.0
         self._writes = 0
+        # Read and reset by the automatic speed control.
+        self._ctl = {"bytes": 0, "write_max": 0.0, "sync_max": 0.0}
         self._stop = threading.Event()
         self._thread = None
         self.on_stall = None  # callback(text or None) for the UI
@@ -71,9 +73,26 @@ class Monitor:
             self._write_time += seconds
             self._write_max = max(self._write_max, seconds)
             self._writes += 1
+            self._ctl["bytes"] += nbytes
+            self._ctl["write_max"] = max(self._ctl["write_max"], seconds)
         if seconds >= SLOW_WRITE:
             log.warning("escrita lenta: parte %s pedaço %s levou %.2fs para gravar %.0f KB",
                         key[0] + 1, key[1], seconds, nbytes / 1024)
+
+    def record_sync(self, seconds):
+        with self._lock:
+            self._ctl["sync_max"] = max(self._ctl["sync_max"], seconds)
+
+    def take_control_stats(self):
+        """Returns (bytes written, worst write, worst sync, longest current
+        wait on the disk) since the last call."""
+        now = time.monotonic()
+        with self._lock:
+            stats = dict(self._ctl)
+            self._ctl = {"bytes": 0, "write_max": 0.0, "sync_max": 0.0}
+            waiting = [now - t for s, t in self._states.values()
+                       if s in ("disco", "sincronizando", "criando arquivo")]
+        return stats["bytes"], stats["write_max"], stats["sync_max"], max(waiting, default=0.0)
 
     def _snapshot(self):
         now = time.monotonic()

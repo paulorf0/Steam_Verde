@@ -206,6 +206,55 @@ class LinkExpired(Exception):
     pass
 
 
+class _AutoSpeed:
+    """Raises the speed limit while the disk keeps up and cuts it as soon as
+    writes start to queue up (AIMD, like TCP congestion control)."""
+    INTERVAL = 2.0
+    START, MIN, STEP = 20.0, 3.0, 3.0
+    SLOW_SYNC, FAST_SYNC, SLOW_WRITE, MAX_WAIT = 4.0, 1.5, 1.0, 2.0
+    COOLDOWN = 10.0
+
+    def __init__(self, limiter, cap, ui):
+        self.limiter, self.ui = limiter, ui
+        self.cap = cap or 1000.0
+        self.rate = min(self.START, self.cap)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="auto-speed", daemon=True)
+
+    def start(self):
+        self._apply()
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=3)
+
+    def _apply(self):
+        self.limiter.set_rate(self.rate)
+        self.ui.set_rate_note(f"auto {self.rate:.0f} MB/s")
+
+    def _run(self):
+        hold_until = 0.0
+        monitor.take_control_stats()
+        while not self._stop.wait(self.INTERVAL):
+            nbytes, write_max, sync_max, waiting = monitor.take_control_stats()
+            speed = nbytes / self.INTERVAL / 1048576
+            now = time.monotonic()
+            if (sync_max > self.SLOW_SYNC or write_max > self.SLOW_WRITE
+                    or waiting > self.MAX_WAIT):
+                new = max(self.MIN, self.rate * 0.6)
+                if new < self.rate:
+                    log.info("velocidade automática: disco sobrecarregado (confirmação %.1fs, "
+                             "escrita %.1fs, esperando %.1fs) -> %.0f MB/s",
+                             sync_max, write_max, waiting, new)
+                self.rate, hold_until = new, now + self.COOLDOWN
+            elif (now >= hold_until and sync_max < self.FAST_SYNC
+                    and speed >= self.rate * 0.85 and self.rate < self.cap):
+                # Only grow while the limit is what holds the download back.
+                self.rate = min(self.cap, self.rate + self.STEP)
+            self._apply()
+
+
 def _download_url(tracker, index, refresh=False):
     """Saved download URL of a part, resolving a new one when missing or expired."""
     url = None if refresh else tracker.saved_url(index)
@@ -236,6 +285,10 @@ class _RateLimiter:
         self._lock = threading.Lock()
         self._next = time.monotonic()
 
+    def set_rate(self, mb_per_s):
+        with self._lock:
+            self.rate = mb_per_s * 1024 * 1024
+
     def consume(self, nbytes, cancel):
         if not self.rate:
             return
@@ -256,6 +309,7 @@ def _sync(f, key):
     f.flush()
     os.fsync(f.fileno())
     elapsed = time.monotonic() - began
+    monitor.record_sync(elapsed)
     if elapsed > 2:
         log.warning("parte %d pedaço %d: disco levou %.1fs para confirmar a gravação",
                     key[0] + 1, key[1], elapsed)
@@ -612,11 +666,15 @@ def download_files(config=None, indices=None):
 
     global _limiter
     _limiter = _RateLimiter(config.get("speed_limit_mb", 0))
+    auto = None
     setup_logging()
     log.info("=== download iniciado: %d parte(s) · config %s", len(indices), config)
     with DownloadUI(len(indices), config, done, sizes) as ui:
         monitor.on_stall = ui.set_warning
         monitor.start()
+        if config.get("auto_speed"):
+            auto = _AutoSpeed(_limiter, config.get("speed_limit_mb", 0), ui)
+            auto.start()
         executor = ThreadPoolExecutor(max_workers=config["parallel_parts"])
         futures = [executor.submit(_download_part, index, dest_folder, config,
                                    ui, tracker)
@@ -630,6 +688,8 @@ def download_files(config=None, indices=None):
             log.info("Ctrl+C: pausando")
             ui.log("[yellow]Cancelando... aguardando as conexões fecharem.")
         executor.shutdown(wait=True, cancel_futures=True)
+        if auto:
+            auto.stop()
         monitor.stop()
         tracker.save(force=True)
 
