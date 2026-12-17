@@ -10,6 +10,8 @@ import threading
 import time
 from datetime import datetime
 
+from download_log import log
+
 STATE_FILE = "pending_download.json"
 SAVE_INTERVAL = 1.0  # seconds
 
@@ -166,4 +168,12 @@ class ResumeTracker:
             if not force and now - self._last_save < SAVE_INTERVAL:
                 return
             self._last_save = now
-            _write_state(self.state)
+            try:
+                _write_state(self.state)
+            except OSError as e:
+                # Another program (antivirus, sync) may hold the file; try next time.
+                log.warning("falha ao salvar o estado: %r", e)
+                return
+        elapsed = time.time() - now
+        if elapsed > 0.5:
+            log.warning("salvar o estado levou %.2fs", elapsed)

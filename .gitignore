@@ -6,3 +6,4 @@ estado.json
 config.json
 pending_download.json
 pending_download.json.tmp
+logs/

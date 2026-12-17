@@ -37,6 +37,7 @@ class DownloadUI:
         self._session_bytes = 0
         self._finished = 0
         self._failed = 0
+        self._warning = None
         self._started_at = None
 
         self.progress = Progress(
@@ -116,6 +117,11 @@ class DownloadUI:
         if task is not None:
             self.progress.update(task, status=text)
 
+    def set_warning(self, text):
+        with self._lock:
+            self._warning = text
+            self._refresh_overall()
+
     def skip_part(self, index, filename, size):
         with self._lock:
             self._sizes[index] = size
@@ -152,6 +158,8 @@ class DownloadUI:
         status = f"{active} baixando" if active else ""
         if self._failed:
             status += f" [red]{self._failed} falha(s)[/]"
+        if self._warning:
+            status += f" [bold yellow]⚠ {self._warning}[/]"
         self.progress.update(self._overall, total=total, description=desc,
                              status=status.strip())
 

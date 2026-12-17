@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from download_config import load_config
 from download_ui import DownloadUI, DownloadCancelled
 from resume_state import ResumeTracker, delete_state
+from download_log import log, monitor, setup_logging
 
 # Chrome 159 User-Agent (the browser used for the powhttp captures).
 HEADERS = {
@@ -212,7 +213,11 @@ def _download_url(tracker, index, refresh=False):
         return url
     # The tls-client session is shared, so resolve one part at a time.
     with _resolve_lock:
+        began = time.monotonic()
         url = _resolve_fuckingfast(_get_tls_session(), tracker.page(index))
+    log.info("parte %d: link %s em %.1fs (%s)", index + 1,
+             "resolvido" if url else "NÃO resolvido", time.monotonic() - began,
+             "expirado" if refresh else "novo")
     if url:
         tracker.set_url(index, url)
     return url
@@ -226,6 +231,36 @@ def _total_from_content_range(value):
     """'bytes 0-999/12345' -> 12345"""
     m = re.match(r"bytes\s+\d+-\d+/(\d+)", value or "")
     return int(m.group(1)) if m else None
+
+
+def _make_sparse(f):
+    """Without this, writing far into a preallocated file makes NTFS fill
+    everything before it with zeros, stalling the download for seconds."""
+    if os.name != "nt":
+        return True
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.DeviceIoControl.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+    kernel32.DeviceIoControl.restype = wintypes.BOOL
+    FSCTL_SET_SPARSE = 0x900C4
+    returned = wintypes.DWORD()
+    ok = kernel32.DeviceIoControl(msvcrt.get_osfhandle(f.fileno()), FSCTL_SET_SPARSE,
+                                  None, 0, None, 0, ctypes.byref(returned), None)
+    if not ok:
+        log.warning("não foi possível marcar %s como sparse (erro %d)",
+                    f.name, ctypes.get_last_error())
+    return bool(ok)
+
+
+def _preallocate(path, total, mode):
+    with open(path, mode) as f:
+        sparse = _make_sparse(f)
+        f.truncate(total)
+    return sparse
 
 
 def _write_all(f, data):
@@ -242,47 +277,65 @@ def _download_segment(link, temp_path, seg_index, segment, config, ui, index,
     from where it stopped and persisting the position for later resumes."""
     start, end, pos = segment
     chunk = config["chunk_kb"] * 1024
-    for attempt in range(config["retries"] + 1):
-        if pos > end:
-            return True
-        try:
-            if response is None:
-                headers = {**HEADERS, "Range": f"bytes={pos}-{end}"}
-                response = requests.get(link, stream=True, headers=headers,
-                                        timeout=config["timeout"])
-                if response.status_code != 206:
-                    raise IOError(f"HTTP {response.status_code}")
-            # Unbuffered, so the saved position never runs ahead of the disk.
-            with open(temp_path, "r+b", buffering=0) as f:
-                f.seek(pos)
-                for data in response.iter_content(chunk_size=chunk):
-                    ui.check_cancel()
-                    if not data:
-                        continue
-                    data = data[:end - pos + 1]
-                    _write_all(f, data)
-                    pos += len(data)
-                    tracker.update_segment(index, seg_index, pos)
-                    ui.advance(index, len(data))
-                    if pos > end:
-                        break
-        except DownloadCancelled:
-            raise
-        except Exception as e:
-            if attempt < config["retries"]:
-                ui.set_status(index, f"[yellow]reconectando pedaço "
-                                     f"({attempt + 1}/{config['retries']})")
-            else:
-                ui.log(f"[red]  Parte {index + 1:02d}: pedaço {start}-{end} falhou: {e}")
-        finally:
-            if response is not None:
-                response.close()
-                response = None
-        if pos > end:
-            return True
-        if attempt < config["retries"] and ui.cancel.wait(min(2 ** (attempt + 1), 10)):
-            raise DownloadCancelled()
-    return False
+    key = (index, seg_index)
+    try:
+        for attempt in range(config["retries"] + 1):
+            if pos > end:
+                return True
+            try:
+                if response is None:
+                    monitor.set_state(key, "conectando")
+                    headers = {**HEADERS, "Range": f"bytes={pos}-{end}"}
+                    response = requests.get(link, stream=True, headers=headers,
+                                            timeout=config["timeout"])
+                    if response.status_code != 206:
+                        raise IOError(f"HTTP {response.status_code}")
+                # Unbuffered, so the saved position never runs ahead of the disk.
+                with open(temp_path, "r+b", buffering=0) as f:
+                    f.seek(pos)
+                    chunks = response.iter_content(chunk_size=chunk)
+                    while pos <= end:
+                        monitor.set_state(key, "rede")
+                        data = next(chunks, None)
+                        if data is None:
+                            break
+                        ui.check_cancel()
+                        if not data:
+                            continue
+                        data = data[:end - pos + 1]
+                        monitor.set_state(key, "disco")
+                        began = time.monotonic()
+                        _write_all(f, data)
+                        monitor.record_write(len(data), time.monotonic() - began, key)
+                        pos += len(data)
+                        monitor.set_state(key, "estado")
+                        tracker.update_segment(index, seg_index, pos)
+                        ui.advance(index, len(data))
+                if pos <= end:
+                    log.warning("parte %d pedaço %d: conexão terminou antes do fim "
+                                "(faltam %.1f MB)", index + 1, seg_index,
+                                (end - pos + 1) / 1048576)
+            except DownloadCancelled:
+                raise
+            except Exception as e:
+                log.warning("parte %d pedaço %d: erro na tentativa %d: %r",
+                            index + 1, seg_index, attempt + 1, e)
+                if attempt < config["retries"]:
+                    ui.set_status(index, f"[yellow]reconectando pedaço "
+                                         f"({attempt + 1}/{config['retries']})")
+                else:
+                    ui.log(f"[red]  Parte {index + 1:02d}: pedaço {start}-{end} falhou: {e}")
+            finally:
+                if response is not None:
+                    response.close()
+                    response = None
+            if pos > end:
+                return True
+            if attempt < config["retries"] and ui.cancel.wait(min(2 ** (attempt + 1), 10)):
+                raise DownloadCancelled()
+        return False
+    finally:
+        monitor.set_state(key, None)
 
 
 def _split_range(start, end, config):
@@ -303,8 +356,9 @@ def _adopt_partial_file(file_path, temp_path, total, config):
     if not 0 < have < total:
         return None
     os.replace(file_path, temp_path)
-    with open(temp_path, "r+b") as f:
-        f.truncate(total)
+    _preallocate(temp_path, total, "r+b")
+    log.info("%s: arquivo parcial da versão antiga reaproveitado (%.1f MB)",
+             os.path.basename(file_path), have / 1048576)
     return [[0, have - 1, have]] + _split_range(have, total - 1, config)
 
 
@@ -359,16 +413,21 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
         done = sum(pos - start for start, _end, pos in segments)
         active = sum(1 for _s, end, pos in segments if pos <= end)
         ui.start_part(index, filename, total, f"{active}x · retomando", done)
+        log.info("parte %d: retomando %s (%.1f/%.1f MB, %d conexões)", index + 1,
+                 filename, done / 1048576, total / 1048576, active)
     elif ranged and total:
         segments = _split_range(0, total - 1, config)
-        with open(temp_path, "wb") as f:
-            f.truncate(total)
+        sparse = _preallocate(temp_path, total, "wb")
         tracker.begin_part(index, filename, total, segments)
         ui.start_part(index, filename, total, f"{len(segments)}x", 0)
+        log.info("parte %d: iniciando %s (%.1f MB, %d conexões, sparse=%s)", index + 1,
+                 filename, total / 1048576, len(segments), sparse)
     else:
         segments = None  # no Range support: single connection, not resumable
         tracker.begin_part(index, filename, total, [])
         ui.start_part(index, filename, total, "1x", 0)
+        log.info("parte %d: iniciando %s sem suporte a Range (HTTP %d)", index + 1,
+                 filename, response.status_code)
 
     if segments is None:
         downloaded = 0
@@ -377,7 +436,10 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
                 for data in response.iter_content(chunk_size=config["chunk_kb"] * 1024):
                     ui.check_cancel()
                     if data:
+                        began_write = time.monotonic()
                         f.write(data)
+                        monitor.record_write(len(data), time.monotonic() - began_write,
+                                             (index, 0))
                         downloaded += len(data)
                         ui.advance(index, len(data))
         finally:
@@ -399,6 +461,7 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
     tracker.complete(index, filename, os.path.getsize(file_path))
     elapsed = max(time.time() - began, 0.001)
     size_mb = os.path.getsize(file_path) / (1024 * 1024)
+    log.info("parte %d: concluída em %.0fs (%.1f MB/s)", index + 1, elapsed, size_mb / elapsed)
     return True, f"{filename} [dim]({size_mb:.1f} MB em {elapsed:.0f}s)[/]"
 
 
@@ -434,7 +497,10 @@ def _download_part(index, dest_folder, config, ui, tracker):
         except DownloadCancelled:
             raise
         except Exception as e:
+            log.exception("parte %d: erro inesperado", index + 1)
             ok, message = False, str(e)
+        if ok is False:
+            log.warning("parte %d: tentativa %d falhou: %s", index + 1, attempt + 1, message)
         if ok is None:
             ui.skip_part(index, message, os.path.getsize(
                 os.path.join(dest_folder, message)))
@@ -464,7 +530,11 @@ def download_files(config=None, indices=None):
     done = {i: b for i, b in done.items() if i in indices}
     sizes = {i: b for i, b in sizes.items() if i in indices}
 
+    setup_logging()
+    log.info("=== download iniciado: %d parte(s) · config %s", len(indices), config)
     with DownloadUI(len(indices), config, done, sizes) as ui:
+        monitor.on_stall = ui.set_warning
+        monitor.start()
         executor = ThreadPoolExecutor(max_workers=config["parallel_parts"])
         futures = [executor.submit(_download_part, index, dest_folder, config,
                                    ui, tracker)
@@ -475,8 +545,10 @@ def download_files(config=None, indices=None):
                 wait(futures, timeout=0.3)
         except KeyboardInterrupt:
             ui.cancel.set()
+            log.info("Ctrl+C: pausando")
             ui.log("[yellow]Cancelando... aguardando as conexões fecharem.")
         executor.shutdown(wait=True, cancel_futures=True)
+        monitor.stop()
         tracker.save(force=True)
 
     if tracker.all_done():
@@ -488,6 +560,7 @@ def download_files(config=None, indices=None):
 
     results = [f.result() for f in futures]
     failed = results.count(False)
+    log.info("=== download terminado: %d ok, %d falha(s)", len(results) - failed, failed)
     if failed:
         print(f"{failed} parte(s) falharam — use a opção de tratamento de "
               "erro para tentar novamente, ou retome o download depois.")
