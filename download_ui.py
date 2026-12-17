@@ -62,7 +62,9 @@ class DownloadUI:
         self.console.print(Panel.fit(
             f"[bold]{self.total_parts}[/] parte(s) · "
             f"[bold]{c['parallel_parts']}[/] ao mesmo tempo · "
-            f"[bold]{c['connections_per_part']}[/] conexão(ões) por parte\n"
+            f"[bold]{c['connections_per_part']}[/] conexão(ões) por parte"
+            + (f" · limite [bold]{c['speed_limit_mb']} MB/s[/]" if c.get("speed_limit_mb") else "")
+            + "\n"
             f"Destino: [bold]{c['dest_folder']}[/]\n"
             "[dim]Ctrl+C pausa o download (dá para retomar depois)[/]",
             title="Download", border_style="cyan"))

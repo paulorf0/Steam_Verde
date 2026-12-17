@@ -14,6 +14,8 @@ NUMERIC_OPTIONS = {
                 "tempo máximo esperando resposta do servidor"),
     "chunk_kb": ("Tamanho do bloco de leitura (KB)", 64, 16, 4096,
                  "quanto é lido da rede por vez antes de gravar no disco"),
+    "speed_limit_mb": ("Limite de velocidade (MB/s, 0 = sem)", 0, 0, 1000,
+                       "velocidade máxima total; útil se o disco não acompanha a rede"),
 }
 
 DEFAULTS = {key: opt[1] for key, opt in NUMERIC_OPTIONS.items()}

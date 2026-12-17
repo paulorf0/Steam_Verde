@@ -1,7 +1,6 @@
 from capture_games import capture_fitgirl_games, filter_fuckingfast_games
 from game_list import menu
 from download_games import get_fuckingfast_links, download_files, TEMP_SUFFIX
-from error_handling import handle_download_error
 from download_config import configure_download
 from resume_state import load_state, create_state, delete_state, summarize
 import json
@@ -28,9 +27,26 @@ def fmt_size(n):
 
 
 def run_download(game_link, config):
-    download_files(config)
-    handle_download_error()
-    print(f"Siga o procedimento da página: {game_link}")
+    indices = None
+    while True:
+        status, failed = download_files(config, indices)
+        if status == "paused":
+            print("Download pausado. Para continuar, abra o programa de novo "
+                  "e escolha retomar.")
+            return
+        if status == "done":
+            print("Todas as partes foram baixadas e conferidas.\n"
+                  f"Siga o procedimento da página para instalar: {game_link}")
+            return
+
+        numbers = ", ".join(str(i + 1) for i in failed)
+        answer = input(f"\n{len(failed)} parte(s) não foram baixadas: {numbers}.\n"
+                       "[T] tentar de novo agora · Enter = deixar para depois > ")
+        if answer.strip().upper() != "T":
+            print("Essas partes ficaram pendentes. Ao abrir o programa de novo, "
+                  "escolha retomar para baixá-las.")
+            return
+        indices = failed
 
 
 def discard_pending(state):
@@ -109,19 +125,23 @@ def start_new_download(link):
     run_download(link, config)
 
 
-offer_resume()
+def main():
+    offer_resume()
 
-if not capture_fitgirl_games():
-    print("Houve um erro para capturar os jogos...")
-    exit(1)
+    if not capture_fitgirl_games():
+        print("Houve um erro para capturar os jogos...")
+        return
 
-filter_fuckingfast_games()
+    filter_fuckingfast_games()
 
-while 1:
-    link = menu()
-    if link:
+    while True:
+        link = menu()
+        if not link:
+            break
         start_new_download(link)
 
-    option = input("Deseja sair? S/N   ")
-    if option.strip().upper() == "S":
-        break
+
+try:
+    main()
+except (KeyboardInterrupt, EOFError):
+    print("\nSaindo.")

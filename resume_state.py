@@ -158,6 +158,19 @@ class ResumeTracker:
             part.update(file=filename, size=size, done=True, segments=[])
         self.save(force=True)
 
+    def verify(self):
+        """Marks finished parts whose file is missing or has the wrong size as
+        not done. Returns their indices."""
+        broken = []
+        for i, part in enumerate(self.state["parts"]):
+            if part["done"] and not self.completed_file(i):
+                with self._lock:
+                    part.update(done=False, segments=[])
+                broken.append(i)
+        if broken:
+            self.save(force=True)
+        return broken
+
     def all_done(self):
         with self._lock:
             return all(p["done"] for p in self.state["parts"])

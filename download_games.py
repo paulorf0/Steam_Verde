@@ -225,6 +225,40 @@ def _download_url(tracker, index, refresh=False):
 
 MIN_SEGMENT_SIZE = 1024 * 1024
 TEMP_SUFFIX = ".baixando"
+# Waiting for the disk every few MB keeps Windows from piling up a write
+# backlog bigger than the disk can absorb, which freezes the whole system.
+SYNC_EVERY = 32 * 1024 * 1024
+
+
+class _RateLimiter:
+    def __init__(self, mb_per_s):
+        self.rate = mb_per_s * 1024 * 1024
+        self._lock = threading.Lock()
+        self._next = time.monotonic()
+
+    def consume(self, nbytes, cancel):
+        if not self.rate:
+            return
+        with self._lock:
+            now = time.monotonic()
+            start = max(self._next, now)
+            self._next = start + nbytes / self.rate
+        if start > now and cancel.wait(start - now):
+            raise DownloadCancelled()
+
+
+_limiter = _RateLimiter(0)
+
+
+def _sync(f, key):
+    monitor.set_state(key, "sincronizando")
+    began = time.monotonic()
+    f.flush()
+    os.fsync(f.fileno())
+    elapsed = time.monotonic() - began
+    if elapsed > 2:
+        log.warning("parte %d pedaço %d: disco levou %.1fs para confirmar a gravação",
+                    key[0] + 1, key[1], elapsed)
 
 
 def _total_from_content_range(value):
@@ -294,6 +328,7 @@ def _download_segment(link, temp_path, seg_index, segment, config, ui, index,
                 with open(temp_path, "r+b", buffering=0) as f:
                     f.seek(pos)
                     chunks = response.iter_content(chunk_size=chunk)
+                    unsynced = 0
                     while pos <= end:
                         monitor.set_state(key, "rede")
                         data = next(chunks, None)
@@ -307,7 +342,13 @@ def _download_segment(link, temp_path, seg_index, segment, config, ui, index,
                         began = time.monotonic()
                         _write_all(f, data)
                         monitor.record_write(len(data), time.monotonic() - began, key)
+                        unsynced += len(data)
+                        if unsynced >= SYNC_EVERY:
+                            _sync(f, key)
+                            unsynced = 0
                         pos += len(data)
+                        monitor.set_state(key, "limite")
+                        _limiter.consume(len(data), ui.cancel)
                         monitor.set_state(key, "estado")
                         tracker.update_segment(index, seg_index, pos)
                         ui.advance(index, len(data))
@@ -441,6 +482,9 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
                         monitor.record_write(len(data), time.monotonic() - began_write,
                                              (index, 0))
                         downloaded += len(data)
+                        if downloaded % SYNC_EVERY < len(data):
+                            _sync(f, (index, 0))
+                        _limiter.consume(len(data), ui.cancel)
                         ui.advance(index, len(data))
         finally:
             response.close()
@@ -514,11 +558,10 @@ def _download_part(index, dest_folder, config, ui, tracker):
 
 def download_files(config=None, indices=None):
     """Downloads the pending download's parts (all, or only 'indices').
-    Returns True if all of them finished."""
+    Returns (status, failed indices) with status "done", "paused" or "failed"."""
     tracker = ResumeTracker.load()
     if not tracker:
-        print("Nenhum download pendente.")
-        return False
+        return "done", []
     config = {**(config or load_config()), "dest_folder": tracker.dest_folder}
     dest_folder = config["dest_folder"]
     os.makedirs(dest_folder, exist_ok=True)
@@ -530,6 +573,8 @@ def download_files(config=None, indices=None):
     done = {i: b for i, b in done.items() if i in indices}
     sizes = {i: b for i, b in sizes.items() if i in indices}
 
+    global _limiter
+    _limiter = _RateLimiter(config.get("speed_limit_mb", 0))
     setup_logging()
     log.info("=== download iniciado: %d parte(s) · config %s", len(indices), config)
     with DownloadUI(len(indices), config, done, sizes) as ui:
@@ -551,17 +596,17 @@ def download_files(config=None, indices=None):
         monitor.stop()
         tracker.save(force=True)
 
+    if ui.cancel.is_set():
+        return "paused", []
+
+    failed = [i for i, f in zip(indices, futures) if f.result() is False]
+    broken = tracker.verify()
+    for i in broken:
+        log.warning("parte %d: arquivo ausente ou com tamanho errado na verificação", i + 1)
+    failed = sorted(set(failed) | set(broken))
+    log.info("=== download terminado: %d ok, %d falha(s)", len(indices) - len(failed), len(failed))
+    if failed:
+        return "failed", failed
     if tracker.all_done():
         delete_state()
-    if ui.cancel.is_set():
-        print("Download pausado. Abra o programa de novo e escolha "
-              "retomar para continuar de onde parou.")
-        return False
-
-    results = [f.result() for f in futures]
-    failed = results.count(False)
-    log.info("=== download terminado: %d ok, %d falha(s)", len(results) - failed, failed)
-    if failed:
-        print(f"{failed} parte(s) falharam — use a opção de tratamento de "
-              "erro para tentar novamente, ou retome o download depois.")
-    return not failed
+    return "done", []

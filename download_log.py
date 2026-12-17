@@ -100,6 +100,9 @@ class Monitor:
                         self.on_stall(None)
                 stalled = False
                 last_bytes, last_change = total, now
+            elif not self._snapshot():
+                # Between parts (resolving links, opening files): not a stall.
+                last_change = now
             elif not stalled and now - last_change >= STALL_AFTER:
                 stalled = True
                 states = self._snapshot()
