@@ -1,5 +1,7 @@
 import json
 
+from capture_games import update_games
+
 PAGE_SIZE = 10
 GAMES_FILE = "jogos.json"
 
@@ -14,11 +16,17 @@ def menu():
 
     while True:
         query = input(
-            "\nBuscar (Enter = todos · :ff = só FuckingFast · q = sair): "
+            "\nBuscar (Enter = todos · :ff = só FuckingFast · :att = atualizar · q = sair): "
         ).strip()
 
         if query.lower() == "q":
             return False
+
+        if query.lower() in (":att", ":atualizar"):
+            update_games()
+            with open(GAMES_FILE, "r", encoding="utf-8") as f:
+                all_games = json.load(f)
+            continue
 
         only_ff = False
         low = query.lower()
