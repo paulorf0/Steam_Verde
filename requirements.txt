@@ -1,3 +1,4 @@
 requests
 beautifulsoup4
 tls-client
+rich
