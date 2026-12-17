@@ -306,6 +306,29 @@ def _download_segment(link, temp_path, seg_index, segment, config, ui, index,
     return False
 
 
+def _split_range(start, end, config):
+    """Splits [start, end] into [seg_start, seg_end, pos] segments."""
+    size = end - start + 1
+    conns = max(1, min(config["connections_per_part"], size // MIN_SEGMENT_SIZE))
+    seg = size // conns
+    return [[start + i * seg, end if i == conns - 1 else start + (i + 1) * seg - 1,
+             start + i * seg] for i in range(conns)]
+
+
+def _adopt_partial_file(file_path, temp_path, total, config):
+    """Older versions wrote parts sequentially under their final name, so a
+    file shorter than expected is a valid prefix that can be continued."""
+    if os.path.exists(temp_path) or not os.path.exists(file_path):
+        return None
+    have = os.path.getsize(file_path)
+    if not 0 < have < total:
+        return None
+    os.replace(file_path, temp_path)
+    with open(temp_path, "r+b") as f:
+        f.truncate(total)
+    return [[0, have - 1, have]] + _split_range(have, total - 1, config)
+
+
 def _download_once(link, dest_folder, index, config, ui, tracker):
     """One attempt at a part. Returns (ok, message); ok is None when the part
     already exists (message is then the filename)."""
@@ -339,8 +362,13 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
         return None, filename
 
     began = time.time()
-    segments = tracker.resumable_segments(index, filename, total, temp_path) \
-        if ranged and total else None
+    segments = None
+    if ranged and total:
+        segments = tracker.resumable_segments(index, filename, total, temp_path)
+        if segments is None:
+            segments = _adopt_partial_file(file_path, temp_path, total, config)
+            if segments:
+                tracker.begin_part(index, filename, total, segments)
 
     if segments:
         response.close()
@@ -349,14 +377,11 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
         active = sum(1 for _s, end, pos in segments if pos <= end)
         ui.start_part(index, filename, total, f"{active}x · retomando", done)
     elif ranged and total:
-        conns = max(1, min(config["connections_per_part"], total // MIN_SEGMENT_SIZE))
-        seg = total // conns
-        segments = [[i * seg, total - 1 if i == conns - 1 else (i + 1) * seg - 1, i * seg]
-                    for i in range(conns)]
+        segments = _split_range(0, total - 1, config)
         with open(temp_path, "wb") as f:
             f.truncate(total)
         tracker.begin_part(index, filename, total, segments)
-        ui.start_part(index, filename, total, f"{conns}x", 0)
+        ui.start_part(index, filename, total, f"{len(segments)}x", 0)
     else:
         segments = None  # no Range support: single connection, not resumable
         tracker.begin_part(index, filename, total, [])
