@@ -1,22 +1,19 @@
 import json
 
 def menu():
-    with open("TodosOsJogos.json", "r", encoding="utf-8") as f:
+    with open("jogos.json", "r", encoding="utf-8") as f:
         all_games = json.load(f)
-    with open("JogosFuckingFast.json", "r", encoding="utf-8") as f:
-        fuckingfast_games = json.load(f)
 
-    game_list = []
     option = input("Buscar apenas por jogos que tem opção fuckingFast? S/N    ")
     if option == "S":
-        game_list = fuckingfast_games
+        game_list = [game for game in all_games if game.get("fuckingfast")]
     else:
         game_list = all_games
 
     print("Lista de Jogos Disponíveis para download. Selecione o número do jogo que deseja: ")
     index = 0
     while index < len(game_list):
-        for i in range(index, index+10):
+        for i in range(index, min(index + 10, len(game_list))):
             print(f"{i+1}. {game_list[i]['nome']}")
         key = input("Digite 's' para sair e tecle qualquer tecla para continuar: ")
         if key == "s":
@@ -26,8 +23,12 @@ def menu():
     option = input("\n 1. Buscar por número \n 2. Buscar por nome \n Digite: ")
     game_link = ""
     if option == "1":
-        index = int(input("Digite o numero: "))
-        game_link = game_list[index-1]["link"]
+        try:
+            index = int(input("Digite o numero: "))
+            game_link = game_list[index-1]["link"]
+        except (ValueError, IndexError):
+            print("Número inválido.")
+            return False
     elif option == "2":
         name = input("Digite o nome: ")
         game_link = search_by_name(game_list, name)

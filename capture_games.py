@@ -9,11 +9,13 @@ HEADERS = {
                   "Chrome/120.0.0.0 Safari/537.36"
 }
 
+GAMES_FILE = "jogos.json"
+
 games = []
 
 def capture_fitgirl_games():
-    if os.path.exists("TodosOsJogos.json"):
-        print("O link para download dos jogos já foram salvo.")
+    if os.path.exists(GAMES_FILE):
+        print("O link para download dos jogos já foi salvo.")
         return True
 
     for page_number in range(1, 102):
@@ -37,13 +39,13 @@ def capture_fitgirl_games():
             names = [a.text.strip() for a in links]
             print(f"Página {page_number}: {len(hrefs)} jogo(s) capturado(s).")
             for name, href in zip(names, hrefs):
-                games.append({"nome": name, "link": href})
+                games.append({"nome": name, "link": href, "fuckingfast": False})
         else:
             print(f"Erro ({response.status_code}) ao pegar a página {page_number}")
 
     if games:
-        with open("TodosOsJogos.json", "w", encoding="utf-8") as f:
-            json.dump(games, f, indent=4, ensure_ascii=False)
+        with open(GAMES_FILE, "w", encoding="utf-8") as f:
+            json.dump(games, f, ensure_ascii=False)
         return True
 
     print("Nenhum jogo foi capturado.")
@@ -51,16 +53,20 @@ def capture_fitgirl_games():
 
 def filter_fuckingfast_games():
 
-    if not os.path.exists("TodosOsJogos.json"):
+    if not os.path.exists(GAMES_FILE):
         return False
 
-    if os.path.exists("JogosFuckingFast.json"):
-        return True
-
-    with open("TodosOsJogos.json", "r", encoding="utf-8") as f:
+    with open(GAMES_FILE, "r", encoding="utf-8") as f:
         all_games = json.load(f)
 
-    fuckingfast_games = []
+    # Se algum jogo já está marcado, a filtragem já foi feita antes.
+    if any(game.get("fuckingfast") for game in all_games):
+        return True
+
+    def save():
+        with open(GAMES_FILE, "w", encoding="utf-8") as f:
+            json.dump(all_games, f, ensure_ascii=False)
+
     checkpoint = 30
     count = 0
 
@@ -73,21 +79,18 @@ def filter_fuckingfast_games():
                 anchors = soup.find_all('a')
                 found = any("Filehoster: FuckingFast" in a.get_text() for a in anchors)
                 if found:
-                    fuckingfast_games.append(game)
-                    print(f"Jogo adicionado: {game}")
+                    game["fuckingfast"] = True
+                    print(f"Jogo marcado: {game['nome']}")
                     count += 1
         except:
             print(f"Erro de conexão no link: {game['link']}")
 
         if count >= checkpoint:
-            with open("JogosFuckingFast.json", "w", encoding="utf-8") as f:
-                json.dump(fuckingfast_games, f, indent=4, ensure_ascii=False)
-            print(f"Checkpoint: {count} jogos salvos até agora.")
+            save()
+            print(f"Checkpoint: progresso salvo.")
             count = 0
 
-    if count > 0:
-        with open("JogosFuckingFast.json", "w", encoding="utf-8") as f:
-            json.dump(fuckingfast_games, f, indent=4, ensure_ascii=False)
-        print("Processamento finalizado. Todos os jogos salvos.")
+    save()
+    print("Processamento finalizado. Todos os jogos salvos.")
 
     return True
