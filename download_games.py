@@ -293,7 +293,10 @@ def _make_sparse(f):
 def _preallocate(path, total, mode):
     with open(path, mode) as f:
         sparse = _make_sparse(f)
-        f.truncate(total)
+        # truncate() fills the new space with zeros on Windows (95s for 2 GB);
+        # writing the last byte of a sparse file is instant.
+        f.seek(total - 1)
+        f.write(b"\0")
     return sparse
 
 
