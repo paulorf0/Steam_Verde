@@ -406,6 +406,7 @@ def _adopt_partial_file(file_path, temp_path, total, config):
 def _download_once(link, dest_folder, index, config, ui, tracker):
     """One attempt at a part. Returns (ok, message); ok is None when the part
     already exists (message is then the filename)."""
+    _starting(index, ui, "conectando")
     # A Range request tells whether the server supports segmented downloads.
     response = requests.get(link, stream=True, timeout=config["timeout"],
                             headers={**HEADERS, "Range": "bytes=0-"})
@@ -440,6 +441,7 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
         return None, filename
 
     began = time.time()
+    _starting(index, ui, "criando arquivo")
     segments = None
     if ranged and total:
         segments = tracker.resumable_segments(index, filename, total, temp_path)
@@ -453,6 +455,7 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
         response = None
         done = sum(pos - start for start, _end, pos in segments)
         active = sum(1 for _s, end, pos in segments if pos <= end)
+        monitor.set_state((index, -1), None)
         ui.start_part(index, filename, total, f"{active}x · retomando", done)
         log.info("parte %d: retomando %s (%.1f/%.1f MB, %d conexões)", index + 1,
                  filename, done / 1048576, total / 1048576, active)
@@ -460,12 +463,14 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
         segments = _split_range(0, total - 1, config)
         sparse = _preallocate(temp_path, total, "wb")
         tracker.begin_part(index, filename, total, segments)
+        monitor.set_state((index, -1), None)
         ui.start_part(index, filename, total, f"{len(segments)}x", 0)
         log.info("parte %d: iniciando %s (%.1f MB, %d conexões, sparse=%s)", index + 1,
                  filename, total / 1048576, len(segments), sparse)
     else:
         segments = None  # no Range support: single connection, not resumable
         tracker.begin_part(index, filename, total, [])
+        monitor.set_state((index, -1), None)
         ui.start_part(index, filename, total, "1x", 0)
         log.info("parte %d: iniciando %s sem suporte a Range (HTTP %d)", index + 1,
                  filename, response.status_code)
@@ -509,9 +514,16 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
     return True, f"{filename} [dim]({size_mb:.1f} MB em {elapsed:.0f}s)[/]"
 
 
+def _starting(index, ui, status):
+    """Startup steps also block on the disk, so show and track them."""
+    ui.prepare_part(index, status)
+    monitor.set_state((index, -1), status)
+
+
 def _attempt(index, dest_folder, config, ui, tracker):
     """One try at a part, getting a fresh link if the saved one expired."""
     for refresh in (False, True):
+        _starting(index, ui, "obtendo link")
         link = _download_url(tracker, index, refresh)
         if not link:
             return False, "não foi possível capturar o link"
@@ -519,6 +531,8 @@ def _attempt(index, dest_folder, config, ui, tracker):
             return _download_once(link, dest_folder, index, config, ui, tracker)
         except LinkExpired:
             pass
+        finally:
+            monitor.set_state((index, -1), None)
     return False, "link recusado pelo servidor"
 
 

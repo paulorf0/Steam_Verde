@@ -105,6 +105,16 @@ class DownloadUI:
                 self._sizes[index] = size
             self._refresh_overall()
 
+    def prepare_part(self, index, status):
+        """Shows a part that is still starting (no file name or size yet)."""
+        with self._lock:
+            if index not in self._tasks:
+                self._tasks[index] = self.progress.add_task(
+                    f"Parte {index + 1:02d} [dim]preparando…", total=None, status=status)
+                self._refresh_overall()
+            else:
+                self.progress.update(self._tasks[index], status=status)
+
     def advance(self, index, nbytes):
         with self._lock:
             self._part_done[index] = self._part_done.get(index, 0) + nbytes
@@ -126,6 +136,9 @@ class DownloadUI:
 
     def skip_part(self, index, filename, size):
         with self._lock:
+            task = self._tasks.pop(index, None)
+            if task is not None:
+                self.progress.remove_task(task)
             self._sizes[index] = size
             self._move_overall(index, size)
             self._finished += 1

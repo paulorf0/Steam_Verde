@@ -82,7 +82,7 @@ class Monitor:
         return states
 
     def _describe(self, states):
-        return ", ".join(f"p{k[0] + 1}.{k[1]}={s} há {age:.1f}s"
+        return ", ".join(f"p{k[0] + 1}{'' if k[1] < 0 else f'.{k[1]}'}={s} há {age:.1f}s"
                          for k, (s, age) in sorted(states.items())) or "nenhuma conexão ativa"
 
     def _run(self):
