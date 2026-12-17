@@ -25,18 +25,21 @@ class DownloadUI:
     Partes concluídas saem da área das barras e viram uma linha de log acima.
     Todos os métodos podem ser chamados de qualquer thread."""
 
-    def __init__(self, total_parts, config):
+    def __init__(self, total_parts, config, initial_done=None, sizes=None):
+        """initial_done/sizes: {índice: bytes} já baixados antes (ao retomar)
+        e tamanhos já conhecidos das partes."""
         self.total_parts = total_parts
         self.config = config
         self.cancel = threading.Event()
         self.console = Console()
         self._lock = threading.Lock()
         self._tasks = {}      # índice da parte -> id da barra
-        self._done = {}       # índice -> bytes já baixados da parte
-        self._sizes = {}      # índice -> tamanho total da parte
+        # índice -> bytes da parte já no disco (inclui sessões anteriores)
+        self._part_done = dict(initial_done or {})
+        self._sizes = dict(sizes or {})  # índice -> tamanho total da parte
+        self._session_bytes = 0          # baixados nesta execução
         self._finished = 0
         self._failed = 0
-        self._skipped_bytes = 0
         self._started_at = None
 
         self.progress = Progress(
@@ -52,7 +55,8 @@ class DownloadUI:
             transient=False,
         )
         self._overall = self.progress.add_task(
-            "[bold cyan]Total", total=None, status="")
+            "[bold cyan]Total", total=None, status="",
+            completed=sum(self._part_done.values()))
         self._refresh_overall()
 
     # ---------- ciclo de vida ----------
@@ -63,7 +67,7 @@ class DownloadUI:
             f"[bold]{c['arquivos_simultaneos']}[/] ao mesmo tempo · "
             f"[bold]{c['conexoes_por_arquivo']}[/] conexão(ões) por parte\n"
             f"Destino: [bold]{c['pasta_destino']}[/]\n"
-            "[dim]Ctrl+C cancela o download[/]",
+            "[dim]Ctrl+C pausa o download (dá para retomar depois)[/]",
             title="Download", border_style="cyan"))
         self._started_at = time.time()
         self.progress.start()
@@ -82,22 +86,31 @@ class DownloadUI:
     def log(self, message):
         self.progress.console.print(message)
 
-    def start_part(self, index, filename, size, conns):
+    def _move_overall(self, index, now_done):
+        """Ajusta o total geral quando a parte passa a valer 'now_done' bytes
+        (ex.: retomada, ou recomeço do zero). Chamar com o lock."""
+        delta = now_done - self._part_done.get(index, 0)
+        self._part_done[index] = now_done
+        if delta:
+            self.progress.advance(self._overall, delta)
+
+    def start_part(self, index, filename, size, status, done=0):
         short = filename if len(filename) <= 22 else "…" + filename[-21:]
         with self._lock:
             if index in self._tasks:
                 self.progress.remove_task(self._tasks[index])
             self._tasks[index] = self.progress.add_task(
                 f"Parte {index + 1:02d} [white]{short}", total=size,
-                status=f"{conns}x")
-            self._done[index] = 0
+                completed=done, status=status)
+            self._move_overall(index, done)
             if size:
                 self._sizes[index] = size
             self._refresh_overall()
 
     def advance(self, index, nbytes):
         with self._lock:
-            self._done[index] = self._done.get(index, 0) + nbytes
+            self._part_done[index] = self._part_done.get(index, 0) + nbytes
+            self._session_bytes += nbytes
             task = self._tasks.get(index)
         if task is not None:
             self.progress.advance(task, nbytes)
@@ -108,25 +121,13 @@ class DownloadUI:
         if task is not None:
             self.progress.update(task, status=text)
 
-    def reset_part(self, index, status):
-        """Zera a parte para uma nova tentativa completa."""
-        with self._lock:
-            lost = self._done.get(index, 0)
-            self._done[index] = 0
-            task = self._tasks.get(index)
-        if task is not None:
-            self.progress.reset(task, status=status)
-        if lost:
-            self.progress.advance(self._overall, -lost)
-
     def skip_part(self, index, filename, size):
         with self._lock:
             self._sizes[index] = size
-            self._skipped_bytes += size
+            self._move_overall(index, size)
             self._finished += 1
             self._refresh_overall()
-        self.progress.advance(self._overall, size)
-        self.log(f"[yellow]↷[/] Parte {index + 1:02d} já baixada, pulando "
+        self.log(f"[yellow]↷[/] Parte {index + 1:02d} já baixada "
                  f"[dim]({filename})[/]")
 
     def finish_part(self, index, ok, message):
@@ -162,10 +163,10 @@ class DownloadUI:
 
     def _print_summary(self):
         elapsed = max(time.time() - (self._started_at or time.time()), 0.001)
-        downloaded = sum(self._done.values())
+        downloaded = self._session_bytes
         speed = downloaded / elapsed
         if self.cancel.is_set():
-            head = "[yellow]Download cancelado.[/]"
+            head = "[yellow]Download pausado.[/]"
         elif self._failed:
             head = f"[red]{self._failed} parte(s) falharam.[/]"
         else:

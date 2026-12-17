@@ -8,6 +8,7 @@ from urllib.parse import unquote, urlparse
 from concurrent.futures import ThreadPoolExecutor, wait
 from download_config import load_config
 from download_ui import DownloadUI, DownloadCancelled
+from resume_state import ResumeTracker, delete_state
 
 # User-Agent do Chrome 159 (o navegador usado nos testes com o powhttp).
 HEADERS = {
@@ -102,22 +103,23 @@ def _sanitize_filename(filename):
     filename = re.sub(r'[\\/:*?"<>|]', "_", filename)
     return filename or "arquivo_sem_nome"
 
-#Chamar essa função.
 def get_fuckingfast_links(url):
+    """Lê a página do jogo na FitGirl e devolve a lista de páginas do
+    FuckingFast (uma por parte), ou None em caso de falha."""
     status, text = _fetch_html(url)
     if status != 200:
         print(f"Erro ao acessar a página (status {status}).")
-        return False
+        return None
 
     soup = BeautifulSoup(text, 'html.parser')
     first_div = soup.find('div', class_='su-spoiler-content su-u-clearfix su-u-trim')
     if not first_div:
-        return False
+        return None
 
     next_div = first_div.find_next('div', class_='su-spoiler-content su-u-clearfix su-u-trim')
     if not next_div:
         print("Não foi possível localizar a seção de links na página.")
-        return False
+        return None
 
     links = [link.get('href') for link in next_div.find_all('a') if link.get('href')]
     links = [
@@ -127,15 +129,8 @@ def get_fuckingfast_links(url):
 
     if not links:
         print("Nenhum link do FuckingFast foi encontrado na página.")
-        return False
-
-    data = {"links": links}
-    with open('links.json', 'w', encoding='utf-8') as json_file:
-        json.dump(data, json_file, ensure_ascii=False, indent=4)
-
-    if not capture_download_links():
-        return False
-    return True
+        return None
+    return links
 
 def _header_ci(headers, name):
     """Busca um header sem diferenciar maiúsculas/minúsculas."""
@@ -209,38 +204,35 @@ def _resolve_fuckingfast(session, link):
         return None
 
 
-def capture_download_links():
-    with open('links.json', 'r', encoding='utf-8') as json_file:
-        data = json.load(json_file)
-
-    links_list = data.get('links', [])
-    download_links = []
+def resolve_download_links(page_links, skip=()):
+    """Resolve as páginas do FuckingFast nas URLs reais de download e grava
+    em links.json, na mesma ordem das partes (None = não resolvida / pulada).
+    Devolve True se há algo para baixar ou se tudo já foi concluído."""
     session = _get_tls_session()
-
-    print(f"Existem {len(links_list)} link(s) para serem capturados...\n\n")
+    pending = [i for i in range(len(page_links)) if i not in skip]
+    print(f"Capturando {len(pending)} link(s) de download...\n")
 
     # Visita a primeira página para estabelecer o cookie do Cloudflare na sessão.
-    if links_list:
-        _fetch_html(links_list[0].split('#')[0])
+    if pending:
+        _fetch_html(page_links[pending[0]].split('#')[0])
 
-    for index, link in enumerate(links_list):
-        real_url = _resolve_fuckingfast(session, link)
+    download_links = [None] * len(page_links)
+    for index in pending:
+        real_url = _resolve_fuckingfast(session, page_links[index])
         if real_url:
-            download_links.append(real_url)
+            download_links[index] = real_url
             print(f"Capturando link da parte {index+1}")
         else:
             print(f"Falha ao capturar link da parte {index+1}")
 
-    if not download_links:
+    with open('links.json', 'w', encoding='utf-8') as json_file:
+        json.dump({"links": download_links}, json_file, ensure_ascii=False, indent=4)
+
+    if pending and not any(download_links):
         print("Houve um erro em capturar os links...")
         return False
-
-    data = {"links": download_links}
-    with open('links.json', 'w', encoding='utf-8') as json_file:
-        json.dump(data, json_file, ensure_ascii=False, indent=4)
-
-    print("Todos os links foram capturados...")
     return True
+
 
 # Pedaços menores que isso não valem a pena dividir em várias conexões.
 MIN_SEGMENT_SIZE = 1024 * 1024
@@ -253,13 +245,37 @@ def _total_from_content_range(value):
     return int(m.group(1)) if m else None
 
 
-def _download_segment(link, temp_path, start, end, config, ui, index,
-                      response=None):
-    """Baixa o intervalo [start, end] do arquivo para a posição certa do
-    arquivo temporário. Se cair no meio, retoma de onde parou."""
+class _NoTracker:
+    """Usado quando não há estado salvo: não guarda nada."""
+    dest_folder = None
+    def initial_progress(self): return {}, {}
+    def completed_file(self, index): return None
+    def resumable_segments(self, *args): return None
+    def begin_part(self, *args): pass
+    def update_segment(self, *args): pass
+    def complete(self, *args): pass
+    def all_done(self): return False
+    def save(self, force=False): pass
+
+
+def _write_all(f, data):
+    """Escreve tudo num arquivo sem buffer (write pode ser parcial)."""
+    view = memoryview(data)
+    while view:
+        written = f.write(view)
+        view = view[written:]
+
+
+def _download_segment(link, temp_path, seg_index, segment, config, ui, index,
+                      tracker, response=None):
+    """Baixa o pedaço [start, end] a partir de 'pos' para a posição certa do
+    arquivo temporário. Se cair no meio, retoma de onde parou, e a posição
+    vai sendo salva para poder retomar mesmo depois de fechar o programa."""
+    start, end, pos = segment
     chunk = config["chunk_kb"] * 1024
-    pos = start
     for attempt in range(config["tentativas"] + 1):
+        if pos > end:
+            return True
         try:
             if response is None:
                 headers = {**HEADERS, "Range": f"bytes={pos}-{end}"}
@@ -267,15 +283,17 @@ def _download_segment(link, temp_path, start, end, config, ui, index,
                                         timeout=config["timeout"])
                 if response.status_code != 206:
                     raise IOError(f"HTTP {response.status_code}")
-            with open(temp_path, "r+b") as f:
+            # Sem buffer: o que foi contado como baixado já está no disco.
+            with open(temp_path, "r+b", buffering=0) as f:
                 f.seek(pos)
                 for data in response.iter_content(chunk_size=chunk):
                     ui.check_cancel()
                     if not data:
                         continue
                     data = data[:end - pos + 1]
-                    f.write(data)
+                    _write_all(f, data)
                     pos += len(data)
+                    tracker.update_segment(index, seg_index, pos)
                     ui.advance(index, len(data))
                     if pos > end:
                         break
@@ -298,8 +316,9 @@ def _download_segment(link, temp_path, start, end, config, ui, index,
     return False
 
 
-def _download_once(link, dest_folder, index, config, ui):
-    """Uma tentativa de baixar a parte. Devolve (ok, mensagem)."""
+def _download_once(link, dest_folder, index, config, ui, tracker):
+    """Uma tentativa de baixar a parte. Devolve (ok, mensagem); ok None
+    significa que a parte já estava baixada (mensagem = nome do arquivo)."""
     # Pede com Range para descobrir se o servidor aceita downloads divididos.
     response = requests.get(link, stream=True, timeout=config["timeout"],
                             headers={**HEADERS, "Range": "bytes=0-"})
@@ -318,7 +337,8 @@ def _download_once(link, dest_folder, index, config, ui):
     file_path = os.path.join(dest_folder, filename)
     temp_path = file_path + TEMP_SUFFIX
 
-    if response.status_code == 206:
+    ranged = response.status_code == 206
+    if ranged:
         total = _total_from_content_range(response.headers.get("Content-Range"))
     else:
         total = int(response.headers.get("Content-Length", 0)) or None
@@ -326,18 +346,35 @@ def _download_once(link, dest_folder, index, config, ui):
     if (config["pular_existentes"] and total and os.path.exists(file_path)
             and os.path.getsize(file_path) == total):
         response.close()
-        return None, filename  # None = pulada
-
-    conns = config["conexoes_por_arquivo"]
-    if total and response.status_code == 206:
-        conns = max(1, min(conns, total // MIN_SEGMENT_SIZE))
-    else:
-        conns = 1  # servidor não aceita Range: uma conexão só.
+        tracker.complete(index, filename, total)
+        return None, filename
 
     began = time.time()
-    ui.start_part(index, filename, total, conns)
+    segments = tracker.resumable_segments(index, filename, total, temp_path) \
+        if ranged and total else None
 
-    if conns == 1:
+    if segments:
+        # Retomando: o arquivo temporário e as posições salvas ainda valem.
+        response.close()
+        response = None
+        done = sum(pos - start for start, _end, pos in segments)
+        active = sum(1 for _s, end, pos in segments if pos <= end)
+        ui.start_part(index, filename, total, f"{active}x · retomando", done)
+    elif ranged and total:
+        conns = max(1, min(config["conexoes_por_arquivo"], total // MIN_SEGMENT_SIZE))
+        seg = total // conns
+        segments = [[i * seg, total - 1 if i == conns - 1 else (i + 1) * seg - 1, i * seg]
+                    for i in range(conns)]
+        with open(temp_path, "wb") as f:
+            f.truncate(total)
+        tracker.begin_part(index, filename, total, segments)
+        ui.start_part(index, filename, total, f"{conns}x", 0)
+    else:
+        segments = None  # servidor não aceita Range: uma conexão, sem retomar.
+        tracker.begin_part(index, filename, total, [])
+        ui.start_part(index, filename, total, "1x", 0)
+
+    if segments is None:
         downloaded = 0
         try:
             with open(temp_path, "wb") as f:
@@ -352,39 +389,43 @@ def _download_once(link, dest_folder, index, config, ui):
         if total and downloaded < total:
             return False, f"incompleta ({downloaded}/{total} bytes)"
     else:
-        with open(temp_path, "wb") as f:
-            f.truncate(total)
-        seg = total // conns
-        ranges = [(i * seg, total - 1 if i == conns - 1 else (i + 1) * seg - 1)
-                  for i in range(conns)]
-        with ThreadPoolExecutor(max_workers=conns) as executor:
-            # A resposta já aberta (bytes=0-) serve o primeiro pedaço.
-            futures = [executor.submit(_download_segment, link, temp_path,
-                                       start, end, config, ui, index,
+        with ThreadPoolExecutor(max_workers=len(segments)) as executor:
+            # Num download novo, a resposta já aberta (bytes=0-) serve o
+            # primeiro pedaço.
+            futures = [executor.submit(_download_segment, link, temp_path, i,
+                                       seg, config, ui, index, tracker,
                                        response if i == 0 else None)
-                       for i, (start, end) in enumerate(ranges)]
+                       for i, seg in enumerate(segments)]
             results = [f.result() for f in futures]
         if not all(results):
             return False, "incompleta: algum pedaço falhou"
 
     os.replace(temp_path, file_path)
+    tracker.complete(index, filename, os.path.getsize(file_path))
     elapsed = max(time.time() - began, 0.001)
     size_mb = os.path.getsize(file_path) / (1024 * 1024)
-    return True, (f"{filename} [dim]({size_mb:.1f} MB em {elapsed:.0f}s, "
-                  f"{size_mb / elapsed:.2f} MB/s)[/]")
+    return True, f"{filename} [dim]({size_mb:.1f} MB em {elapsed:.0f}s)[/]"
 
 
-def _download_part(link, dest_folder, index, config, ui):
+def _download_part(link, dest_folder, index, config, ui, tracker):
     """Baixa uma parte com novas tentativas, reportando tudo na tela."""
+    already = tracker.completed_file(index)
+    if already:
+        ui.skip_part(index, *already)
+        return True
+    if not link:
+        ui.finish_part(index, False, "[red]falhou:[/] link de download não capturado")
+        return False
+
     message = "erro desconhecido"
     for attempt in range(config["tentativas"] + 1):
         if attempt:
-            ui.reset_part(index, f"[yellow]tentativa {attempt + 1}/"
+            ui.set_status(index, f"[yellow]tentativa {attempt + 1}/"
                                  f"{config['tentativas'] + 1} ({message})")
             if ui.cancel.wait(min(2 ** attempt, 30)):
                 raise DownloadCancelled()
         try:
-            ok, message = _download_once(link, dest_folder, index, config, ui)
+            ok, message = _download_once(link, dest_folder, index, config, ui, tracker)
         except DownloadCancelled:
             raise
         except Exception as e:
@@ -402,14 +443,23 @@ def _download_part(link, dest_folder, index, config, ui):
 
 def _run_parts(jobs, config):
     """Executa as partes (lista de (índice, link)) com a tela ao vivo.
-    Devolve a lista de resultados (True/False), ou None se cancelado."""
+    Devolve (resultados, tracker); resultados é None se foi cancelado."""
+    tracker = ResumeTracker.load() or _NoTracker()
+    if tracker.dest_folder:
+        # Ao retomar, os arquivos parciais estão na pasta do download original.
+        config = {**config, "pasta_destino": tracker.dest_folder}
     dest_folder = config["pasta_destino"]
     os.makedirs(dest_folder, exist_ok=True)
 
-    with DownloadUI(len(jobs), config) as ui:
+    done, sizes = tracker.initial_progress()
+    wanted = {index for index, _ in jobs}
+    done = {i: b for i, b in done.items() if i in wanted}
+    sizes = {i: b for i, b in sizes.items() if i in wanted}
+
+    with DownloadUI(len(jobs), config, done, sizes) as ui:
         executor = ThreadPoolExecutor(max_workers=config["arquivos_simultaneos"])
         futures = [executor.submit(_download_part, link, dest_folder, index,
-                                   config, ui)
+                                   config, ui, tracker)
                    for index, link in jobs]
         try:
             # Espera em fatias curtas para o Ctrl+C funcionar no Windows.
@@ -419,22 +469,25 @@ def _run_parts(jobs, config):
             ui.cancel.set()
             ui.log("[yellow]Cancelando... aguardando as conexões fecharem.")
         executor.shutdown(wait=True, cancel_futures=True)
+        tracker.save(force=True)
 
+    if tracker.all_done():
+        delete_state()
     if ui.cancel.is_set():
-        return None
-    return [f.result() for f in futures]
+        return None, tracker
+    return [f.result() for f in futures], tracker
 
 
 def download_file(link, dest_folder=None, index=0, config=None):
     config = dict(config or load_config())
     if dest_folder:
         config["pasta_destino"] = dest_folder
-    results = _run_parts([(index, link)], config)
+    results, _ = _run_parts([(index, link)], config)
     return bool(results and results[0])
 
 
-#Posteriormente deve chamar esse procedimento.
 def download_files(config=None):
+    """Baixa todas as partes de links.json. Devolve True se todas terminaram."""
     config = config or load_config()
     with open('links.json', 'r', encoding='utf-8') as json_file:
         data = json.load(json_file)
@@ -444,10 +497,15 @@ def download_files(config=None):
         print("Nenhum link encontrado no arquivo JSON.")
         return False
 
-    results = _run_parts(list(enumerate(links_list)), config)
+    results, tracker = _run_parts(list(enumerate(links_list)), config)
+    resumable = not isinstance(tracker, _NoTracker)
     if results is None:
-        print("Os arquivos já baixados foram mantidos; as partes "
-              f"incompletas ficaram como '*{TEMP_SUFFIX}'.")
+        if resumable:
+            print("Download pausado. Abra o programa de novo e escolha "
+                  "retomar para continuar de onde parou.")
+        else:
+            print("Os arquivos já baixados foram mantidos; as partes "
+                  f"incompletas ficaram como '*{TEMP_SUFFIX}'.")
         return False
 
     successes = sum(1 for r in results if r)
@@ -456,5 +514,6 @@ def download_files(config=None):
         return True
 
     print(f"{total - successes} parte(s) falharam — use a opção de "
-          "tratamento de erro para tentar novamente.")
+          "tratamento de erro para tentar novamente"
+          + (", ou retome o download depois." if resumable else "."))
     return False
