@@ -1,9 +1,8 @@
-"""Estado de um download em andamento, salvo em disco para poder retomar.
+"""Download state persisted to disk so an interrupted download can be resumed.
 
-O arquivo guarda, para cada parte do jogo, a página do FuckingFast (os links
-reais de download expiram, então são resolvidos de novo ao retomar), o nome
-e tamanho do arquivo e, para downloads divididos, até onde cada pedaço já
-foi gravado no arquivo temporário.
+Stores the FuckingFast page of each part (the real download URLs expire and
+are resolved again on resume) and, for segmented downloads, how far each
+segment was written into the temp file.
 """
 import json
 import os
@@ -11,15 +10,15 @@ import threading
 import time
 from datetime import datetime
 
-STATE_FILE = "download_pendente.json"
-SAVE_INTERVAL = 1.0  # segundos entre gravações durante o download
+STATE_FILE = "pending_download.json"
+SAVE_INTERVAL = 1.0  # seconds
 
 
 def load_state():
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             state = json.load(f)
-        if isinstance(state, dict) and state.get("partes"):
+        if isinstance(state, dict) and state.get("parts"):
             return state
     except (OSError, ValueError):
         pass
@@ -35,19 +34,19 @@ def _write_state(state):
     tmp = STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, STATE_FILE)  # troca atômica: nunca fica pela metade
+    os.replace(tmp, STATE_FILE)  # atomic, never left half-written
 
 
 def create_state(game_link, game_name, page_links, dest_folder):
-    """Começa um download novo (substitui qualquer pendente)."""
+    """Starts a new download, replacing any pending one."""
     state = {
-        "jogo": game_link,
-        "nome": game_name or game_link,
-        "pasta_destino": dest_folder,
-        "iniciado_em": datetime.now().strftime("%d/%m/%Y %H:%M"),
-        "partes": [
-            {"pagina": page, "arquivo": None, "tamanho": None,
-             "concluida": False, "segmentos": []}
+        "game_link": game_link,
+        "name": game_name or game_link,
+        "dest_folder": dest_folder,
+        "started_at": datetime.now().strftime("%d/%m/%Y %H:%M"),
+        "parts": [
+            {"page": page, "file": None, "size": None,
+             "done": False, "segments": []}
             for page in page_links
         ],
     }
@@ -56,22 +55,22 @@ def create_state(game_link, game_name, page_links, dest_folder):
 
 
 def part_bytes_done(part):
-    if part["concluida"]:
-        return part["tamanho"] or 0
-    return sum(pos - start for start, _end, pos in part["segmentos"])
+    if part["done"]:
+        return part["size"] or 0
+    return sum(pos - start for start, _end, pos in part["segments"])
 
 
 def summarize(state):
-    """(partes concluídas, total de partes, bytes baixados, bytes conhecidos)"""
-    parts = state["partes"]
-    done = sum(1 for p in parts if p["concluida"])
-    got = sum(part_bytes_done(p) for p in parts)
-    known = sum(p["tamanho"] or 0 for p in parts)
-    return done, len(parts), got, known
+    """Returns (finished parts, total parts, bytes downloaded, known total bytes)."""
+    parts = state["parts"]
+    finished = sum(1 for p in parts if p["done"])
+    downloaded = sum(part_bytes_done(p) for p in parts)
+    known = sum(p["size"] or 0 for p in parts)
+    return finished, len(parts), downloaded, known
 
 
 class ResumeTracker:
-    """Acesso ao estado durante o download. Seguro para várias threads."""
+    """Thread-safe access to the state while downloading."""
 
     def __init__(self, state):
         self.state = state
@@ -85,49 +84,46 @@ class ResumeTracker:
 
     @property
     def dest_folder(self):
-        return self.state["pasta_destino"]
+        return self.state["dest_folder"]
 
     def _part(self, index):
-        parts = self.state["partes"]
+        parts = self.state["parts"]
         return parts[index] if 0 <= index < len(parts) else None
 
     def initial_progress(self):
-        """{índice: bytes já baixados} e {índice: tamanho} das partes."""
+        """Returns ({index: bytes done}, {index: size}) for all parts."""
         with self._lock:
-            done = {i: part_bytes_done(p) for i, p in enumerate(self.state["partes"])}
-            sizes = {i: p["tamanho"] for i, p in enumerate(self.state["partes"])
-                     if p["tamanho"]}
+            done = {i: part_bytes_done(p) for i, p in enumerate(self.state["parts"])}
+            sizes = {i: p["size"] for i, p in enumerate(self.state["parts"]) if p["size"]}
         return done, sizes
 
     def completed_file(self, index):
-        """Se a parte já foi concluída e o arquivo continua lá, devolve
-        (nome, tamanho); senão None."""
+        """(filename, size) if the part is finished and still on disk, else None."""
         part = self._part(index)
-        if not part or not part["concluida"] or not part["arquivo"]:
+        if not part or not part["done"] or not part["file"]:
             return None
-        path = os.path.join(self.dest_folder, part["arquivo"])
-        if os.path.exists(path) and os.path.getsize(path) == part["tamanho"]:
-            return part["arquivo"], part["tamanho"]
+        path = os.path.join(self.dest_folder, part["file"])
+        if os.path.exists(path) and os.path.getsize(path) == part["size"]:
+            return part["file"], part["size"]
         return None
 
     def resumable_segments(self, index, filename, total, temp_path):
-        """Pedaços salvos da parte, se o arquivo temporário ainda bate com
-        eles (mesmo nome e tamanho). Senão None — começa do zero."""
+        """Saved segments, if the temp file still matches them; else None."""
         part = self._part(index)
-        if (not part or part["concluida"] or not part["segmentos"]
-                or part["arquivo"] != filename or part["tamanho"] != total):
+        if (not part or part["done"] or not part["segments"]
+                or part["file"] != filename or part["size"] != total):
             return None
         if not os.path.exists(temp_path) or os.path.getsize(temp_path) != total:
             return None
-        return [list(seg) for seg in part["segmentos"]]
+        return [list(seg) for seg in part["segments"]]
 
     def begin_part(self, index, filename, total, segments):
         part = self._part(index)
         if not part:
             return
         with self._lock:
-            part.update(arquivo=filename, tamanho=total, concluida=False,
-                        segmentos=[list(s) for s in segments])
+            part.update(file=filename, size=total, done=False,
+                        segments=[list(s) for s in segments])
         self.save(force=True)
 
     def update_segment(self, index, seg_index, pos):
@@ -135,7 +131,7 @@ class ResumeTracker:
         if not part:
             return
         with self._lock:
-            part["segmentos"][seg_index][2] = pos
+            part["segments"][seg_index][2] = pos
         self.save()
 
     def complete(self, index, filename, size):
@@ -143,13 +139,12 @@ class ResumeTracker:
         if not part:
             return
         with self._lock:
-            part.update(arquivo=filename, tamanho=size, concluida=True,
-                        segmentos=[])
+            part.update(file=filename, size=size, done=True, segments=[])
         self.save(force=True)
 
     def all_done(self):
         with self._lock:
-            return all(p["concluida"] for p in self.state["partes"])
+            return all(p["done"] for p in self.state["parts"])
 
     def save(self, force=False):
         now = time.time()

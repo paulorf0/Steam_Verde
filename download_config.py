@@ -1,17 +1,15 @@
-"""Tela de configuração do download e persistência em config.json."""
 import json
-import os
 
 CONFIG_FILE = "config.json"
 
-# chave: (rótulo, padrão, mínimo, máximo, descrição)
+# key: (label, default, min, max, description)
 NUMERIC_OPTIONS = {
-    "arquivos_simultaneos": ("Partes baixadas ao mesmo tempo", 2, 1, 16,
-                             "quantos arquivos .rar são baixados em paralelo"),
-    "conexoes_por_arquivo": ("Threads (conexões) por parte", 4, 1, 16,
+    "parallel_parts": ("Partes baixadas ao mesmo tempo", 2, 1, 16,
+                       "quantos arquivos .rar são baixados em paralelo"),
+    "connections_per_part": ("Threads (conexões) por parte", 4, 1, 16,
                              "divide cada parte em pedaços baixados em paralelo"),
-    "tentativas": ("Tentativas em caso de falha", 3, 0, 10,
-                   "quantas vezes tentar de novo uma parte/pedaço que falhou"),
+    "retries": ("Tentativas em caso de falha", 3, 0, 10,
+                "quantas vezes tentar de novo uma parte/pedaço que falhou"),
     "timeout": ("Timeout de conexão (s)", 30, 5, 300,
                 "tempo máximo esperando resposta do servidor"),
     "chunk_kb": ("Tamanho do bloco de leitura (KB)", 64, 16, 4096,
@@ -19,12 +17,12 @@ NUMERIC_OPTIONS = {
 }
 
 DEFAULTS = {key: opt[1] for key, opt in NUMERIC_OPTIONS.items()}
-DEFAULTS["pasta_destino"] = "downloads"
-DEFAULTS["pular_existentes"] = True
+DEFAULTS["dest_folder"] = "downloads"
+DEFAULTS["skip_existing"] = True
 
 
 def load_config():
-    """Lê config.json, completando/corrigindo valores ausentes ou inválidos."""
+    """Reads config.json, falling back to defaults for missing or invalid values."""
     config = dict(DEFAULTS)
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -37,9 +35,9 @@ def load_config():
     for key, (_, default, lo, hi, _) in NUMERIC_OPTIONS.items():
         if not isinstance(config[key], int) or not lo <= config[key] <= hi:
             config[key] = default
-    if not isinstance(config["pasta_destino"], str) or not config["pasta_destino"].strip():
-        config["pasta_destino"] = DEFAULTS["pasta_destino"]
-    config["pular_existentes"] = bool(config["pular_existentes"])
+    if not isinstance(config["dest_folder"], str) or not config["dest_folder"].strip():
+        config["dest_folder"] = DEFAULTS["dest_folder"]
+    config["skip_existing"] = bool(config["skip_existing"])
     return config
 
 
@@ -58,9 +56,9 @@ def _show(config, total_parts):
     for i, (key, (label, *_)) in enumerate(items, start=1):
         print(f"  {i}. {label:<36} {config[key]}")
     n = len(items)
-    print(f"  {n + 1}. {'Pasta de destino':<36} {config['pasta_destino']}")
-    pular = "Sim" if config["pular_existentes"] else "Não"
-    print(f"  {n + 2}. {'Pular partes já baixadas':<36} {pular}")
+    print(f"  {n + 1}. {'Pasta de destino':<36} {config['dest_folder']}")
+    skip = "Sim" if config["skip_existing"] else "Não"
+    print(f"  {n + 2}. {'Pular partes já baixadas':<36} {skip}")
     print("-" * 56)
     print("  Enter = iniciar download · r = restaurar padrões · c = cancelar")
 
@@ -78,8 +76,7 @@ def _edit_numeric(config, key):
 
 
 def configure_download(total_parts=None):
-    """Mostra a tela de configuração. Devolve o dict de configuração
-    (já salvo em config.json) ou None se o usuário cancelar."""
+    """Shows the settings screen. Returns the saved config, or None if cancelled."""
     config = load_config()
     keys = list(NUMERIC_OPTIONS.keys())
 
@@ -104,10 +101,10 @@ def configure_download(total_parts=None):
         if 1 <= num <= len(keys):
             _edit_numeric(config, keys[num - 1])
         elif num == len(keys) + 1:
-            folder = input(f"Nova pasta (atual {config['pasta_destino']}): ").strip().strip('"')
+            folder = input(f"Nova pasta (atual {config['dest_folder']}): ").strip().strip('"')
             if folder:
-                config["pasta_destino"] = folder
+                config["dest_folder"] = folder
         elif num == len(keys) + 2:
-            config["pular_existentes"] = not config["pular_existentes"]
+            config["skip_existing"] = not config["skip_existing"]
         else:
             print("Opção fora do intervalo.")

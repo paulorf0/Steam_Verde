@@ -29,7 +29,6 @@ def fmt_size(n):
 
 
 def run_download(game_link, page_links, skip, config):
-    """Resolve os links das partes que faltam e baixa."""
     try:
         if not resolve_download_links(page_links, skip):
             print("Não foi possível capturar os links de download. "
@@ -48,9 +47,9 @@ def run_download(game_link, page_links, skip, config):
 
 
 def discard_pending(state):
-    folder = state["pasta_destino"]
-    temps = [os.path.join(folder, p["arquivo"] + TEMP_SUFFIX)
-             for p in state["partes"] if p["arquivo"] and not p["concluida"]]
+    folder = state["dest_folder"]
+    temps = [os.path.join(folder, p["file"] + TEMP_SUFFIX)
+             for p in state["parts"] if p["file"] and not p["done"]]
     temps = [t for t in temps if os.path.exists(t)]
     if temps:
         answer = input(f"Apagar também {len(temps)} arquivo(s) parcial(is) "
@@ -63,21 +62,19 @@ def discard_pending(state):
 
 
 def offer_resume():
-    """Se há um download interrompido, oferece retomar, descartar ou
-    deixar para depois (o pendente continua salvo)."""
     state = load_state()
     if not state:
         return
 
-    done, total, got, known = summarize(state)
+    finished, total, downloaded, known = summarize(state)
     print("\n" + "=" * 56)
     print("  DOWNLOAD PENDENTE")
     print("=" * 56)
-    print(f"  Jogo:    {state['nome']}")
-    print(f"  Início:  {state.get('iniciado_em', '?')}")
-    print(f"  Partes:  {done}/{total} concluída(s)")
-    print(f"  Baixado: {fmt_size(got)}" + (f" de ~{fmt_size(known)} conhecidos" if known else ""))
-    print(f"  Pasta:   {state['pasta_destino']}")
+    print(f"  Jogo:    {state['name']}")
+    print(f"  Início:  {state.get('started_at', '?')}")
+    print(f"  Partes:  {finished}/{total} concluída(s)")
+    print(f"  Baixado: {fmt_size(downloaded)}" + (f" de ~{fmt_size(known)} conhecidos" if known else ""))
+    print(f"  Pasta:   {state['dest_folder']}")
     print("-" * 56)
 
     while True:
@@ -95,13 +92,13 @@ def offer_resume():
     if config is None:
         print("Retomada cancelada. O download continua pendente.")
         return
-    if config["pasta_destino"] != state["pasta_destino"]:
-        print(f"A pasta de destino continua '{state['pasta_destino']}', "
+    if config["dest_folder"] != state["dest_folder"]:
+        print(f"A pasta de destino continua '{state['dest_folder']}', "
               "onde estão os arquivos já baixados.")
-    config["pasta_destino"] = state["pasta_destino"]
+    config["dest_folder"] = state["dest_folder"]
 
-    skip = {i for i, p in enumerate(state["partes"]) if p["concluida"]}
-    run_download(state["jogo"], [p["pagina"] for p in state["partes"]], skip, config)
+    skip = {i for i, p in enumerate(state["parts"]) if p["done"]}
+    run_download(state["game_link"], [p["page"] for p in state["parts"]], skip, config)
 
 
 def start_new_download(link):
@@ -112,7 +109,7 @@ def start_new_download(link):
 
     pending = load_state()
     if pending:
-        answer = input(f"Existe um download pendente de '{pending['nome']}'. "
+        answer = input(f"Existe um download pendente de '{pending['name']}'. "
                        "Começar este vai substituí-lo. Continuar? S/N   ").strip().upper()
         if answer != "S":
             return
@@ -122,7 +119,7 @@ def start_new_download(link):
         print("Download cancelado.")
         return
 
-    create_state(link, game_name(link), page_links, config["pasta_destino"])
+    create_state(link, game_name(link), page_links, config["dest_folder"])
     run_download(link, page_links, set(), config)
 
 

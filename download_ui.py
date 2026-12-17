@@ -1,4 +1,4 @@
-"""Tela de download ao vivo: barras de progresso, velocidade e tempo restante."""
+"""Live download view: progress bars, speed and ETA."""
 import threading
 import time
 
@@ -9,7 +9,7 @@ from rich.progress import (BarColumn, DownloadColumn, Progress, TextColumn,
 
 
 class DownloadCancelled(Exception):
-    """Levantada nas threads de download quando o usuário cancela (Ctrl+C)."""
+    """Raised in download threads when the user presses Ctrl+C."""
 
 
 def _fmt_size(n):
@@ -21,23 +21,20 @@ def _fmt_size(n):
 
 
 class DownloadUI:
-    """Mostra uma barra geral e uma barra por parte em andamento.
-    Partes concluídas saem da área das barras e viram uma linha de log acima.
-    Todos os métodos podem ser chamados de qualquer thread."""
+    """One overall bar plus one bar per active part; finished parts become a
+    log line above the bars. Thread-safe."""
 
     def __init__(self, total_parts, config, initial_done=None, sizes=None):
-        """initial_done/sizes: {índice: bytes} já baixados antes (ao retomar)
-        e tamanhos já conhecidos das partes."""
+        """initial_done/sizes: {index: bytes} already on disk and known part sizes."""
         self.total_parts = total_parts
         self.config = config
         self.cancel = threading.Event()
         self.console = Console()
         self._lock = threading.Lock()
-        self._tasks = {}      # índice da parte -> id da barra
-        # índice -> bytes da parte já no disco (inclui sessões anteriores)
-        self._part_done = dict(initial_done or {})
-        self._sizes = dict(sizes or {})  # índice -> tamanho total da parte
-        self._session_bytes = 0          # baixados nesta execução
+        self._tasks = {}
+        self._part_done = dict(initial_done or {})  # includes previous sessions
+        self._sizes = dict(sizes or {})
+        self._session_bytes = 0
         self._finished = 0
         self._failed = 0
         self._started_at = None
@@ -59,14 +56,13 @@ class DownloadUI:
             completed=sum(self._part_done.values()))
         self._refresh_overall()
 
-    # ---------- ciclo de vida ----------
     def __enter__(self):
         c = self.config
         self.console.print(Panel.fit(
             f"[bold]{self.total_parts}[/] parte(s) · "
-            f"[bold]{c['arquivos_simultaneos']}[/] ao mesmo tempo · "
-            f"[bold]{c['conexoes_por_arquivo']}[/] conexão(ões) por parte\n"
-            f"Destino: [bold]{c['pasta_destino']}[/]\n"
+            f"[bold]{c['parallel_parts']}[/] ao mesmo tempo · "
+            f"[bold]{c['connections_per_part']}[/] conexão(ões) por parte\n"
+            f"Destino: [bold]{c['dest_folder']}[/]\n"
             "[dim]Ctrl+C pausa o download (dá para retomar depois)[/]",
             title="Download", border_style="cyan"))
         self._started_at = time.time()
@@ -78,7 +74,6 @@ class DownloadUI:
         self._print_summary()
         return False
 
-    # ---------- chamadas das threads ----------
     def check_cancel(self):
         if self.cancel.is_set():
             raise DownloadCancelled()
@@ -87,8 +82,8 @@ class DownloadUI:
         self.progress.console.print(message)
 
     def _move_overall(self, index, now_done):
-        """Ajusta o total geral quando a parte passa a valer 'now_done' bytes
-        (ex.: retomada, ou recomeço do zero). Chamar com o lock."""
+        """Moves the overall bar when a part jumps to 'now_done' bytes
+        (resumed or restarted). Call with the lock held."""
         delta = now_done - self._part_done.get(index, 0)
         self._part_done[index] = now_done
         if delta:
@@ -143,10 +138,9 @@ class DownloadUI:
         mark = "[green]✔[/]" if ok else "[red]✖[/]"
         self.log(f"{mark} Parte {index + 1:02d} {message}")
 
-    # ---------- interno ----------
     def _refresh_overall(self):
-        """Atualiza o total geral. Como o tamanho de cada parte só é conhecido
-        quando ela começa, estima as que faltam pela média das conhecidas."""
+        """Part sizes are only known once a part starts, so unknown ones are
+        estimated from the average of the known ones."""
         known = self._sizes
         if known:
             avg = sum(known.values()) / len(known)

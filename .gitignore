@@ -4,5 +4,5 @@ links.json
 downloads/
 estado.json
 config.json
-download_pendente.json
-download_pendente.json.tmp
+pending_download.json
+pending_download.json.tmp
