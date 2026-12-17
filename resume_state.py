@@ -1,7 +1,7 @@
 """Download state persisted to disk so an interrupted download can be resumed.
 
-Stores the FuckingFast page of each part (the real download URLs expire and
-are resolved again on resume) and, for segmented downloads, how far each
+Stores the FuckingFast page of each part, its last resolved download URL
+(re-resolved when it expires) and, for segmented downloads, how far each
 segment was written into the temp file.
 """
 import json
@@ -45,7 +45,7 @@ def create_state(game_link, game_name, page_links, dest_folder):
         "dest_folder": dest_folder,
         "started_at": datetime.now().strftime("%d/%m/%Y %H:%M"),
         "parts": [
-            {"page": page, "file": None, "size": None,
+            {"page": page, "url": None, "file": None, "size": None,
              "done": False, "segments": []}
             for page in page_links
         ],
@@ -89,6 +89,20 @@ class ResumeTracker:
     def _part(self, index):
         parts = self.state["parts"]
         return parts[index] if 0 <= index < len(parts) else None
+
+    def part_count(self):
+        return len(self.state["parts"])
+
+    def page(self, index):
+        return self.state["parts"][index]["page"]
+
+    def saved_url(self, index):
+        return self.state["parts"][index].get("url")
+
+    def set_url(self, index, url):
+        with self._lock:
+            self.state["parts"][index]["url"] = url
+        self.save(force=True)
 
     def initial_progress(self):
         """Returns ({index: bytes done}, {index: size}) for all parts."""

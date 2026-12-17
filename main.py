@@ -1,7 +1,6 @@
 from capture_games import capture_fitgirl_games, filter_fuckingfast_games
 from game_list import menu
-from download_games import (get_fuckingfast_links, resolve_download_links,
-                            download_files, TEMP_SUFFIX)
+from download_games import get_fuckingfast_links, download_files, TEMP_SUFFIX
 from error_handling import handle_download_error
 from download_config import configure_download
 from resume_state import load_state, create_state, delete_state, summarize
@@ -28,21 +27,9 @@ def fmt_size(n):
     return f"{n:.2f} TB"
 
 
-def run_download(game_link, page_links, skip, config):
-    try:
-        if not resolve_download_links(page_links, skip):
-            print("Não foi possível capturar os links de download. "
-                  "O download continua pendente; tente retomar mais tarde.")
-            return
-    except KeyboardInterrupt:
-        print("\nInterrompido. O download continua pendente para retomar depois.")
-        return
-
+def run_download(game_link, config):
     download_files(config)
     handle_download_error()
-    if os.path.exists('links.json'):
-        os.remove('links.json')
-
     print(f"Siga o procedimento da página: {game_link}")
 
 
@@ -97,8 +84,7 @@ def offer_resume():
               "onde estão os arquivos já baixados.")
     config["dest_folder"] = state["dest_folder"]
 
-    skip = {i for i, p in enumerate(state["parts"]) if p["done"]}
-    run_download(state["game_link"], [p["page"] for p in state["parts"]], skip, config)
+    run_download(state["game_link"], config)
 
 
 def start_new_download(link):
@@ -120,7 +106,7 @@ def start_new_download(link):
         return
 
     create_state(link, game_name(link), page_links, config["dest_folder"])
-    run_download(link, page_links, set(), config)
+    run_download(link, config)
 
 
 offer_resume()

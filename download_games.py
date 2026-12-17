@@ -3,6 +3,7 @@ import requests
 import json
 import re
 import os
+import threading
 import time
 from urllib.parse import unquote, urlparse
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -197,33 +198,24 @@ def _resolve_fuckingfast(session, link):
         return None
 
 
-def resolve_download_links(page_links, skip=()):
-    """Writes the real download URLs to links.json in part order (None for
-    skipped or unresolved parts). Returns False if none could be resolved."""
-    session = _get_tls_session()
-    pending = [i for i in range(len(page_links)) if i not in skip]
-    print(f"Capturando {len(pending)} link(s) de download...\n")
+_resolve_lock = threading.Lock()
 
-    # Visit one page first to get the Cloudflare cookie.
-    if pending:
-        _fetch_html(page_links[pending[0]].split('#')[0])
 
-    download_links = [None] * len(page_links)
-    for index in pending:
-        real_url = _resolve_fuckingfast(session, page_links[index])
-        if real_url:
-            download_links[index] = real_url
-            print(f"Capturando link da parte {index+1}")
-        else:
-            print(f"Falha ao capturar link da parte {index+1}")
+class LinkExpired(Exception):
+    pass
 
-    with open('links.json', 'w', encoding='utf-8') as json_file:
-        json.dump({"links": download_links}, json_file, ensure_ascii=False, indent=4)
 
-    if pending and not any(download_links):
-        print("Houve um erro em capturar os links...")
-        return False
-    return True
+def _download_url(tracker, index, refresh=False):
+    """Saved download URL of a part, resolving a new one when missing or expired."""
+    url = None if refresh else tracker.saved_url(index)
+    if url:
+        return url
+    # The tls-client session is shared, so resolve one part at a time.
+    with _resolve_lock:
+        url = _resolve_fuckingfast(_get_tls_session(), tracker.page(index))
+    if url:
+        tracker.set_url(index, url)
+    return url
 
 
 MIN_SEGMENT_SIZE = 1024 * 1024
@@ -234,19 +226,6 @@ def _total_from_content_range(value):
     """'bytes 0-999/12345' -> 12345"""
     m = re.match(r"bytes\s+\d+-\d+/(\d+)", value or "")
     return int(m.group(1)) if m else None
-
-
-class _NoTracker:
-    """Used when there is no saved state."""
-    dest_folder = None
-    def initial_progress(self): return {}, {}
-    def completed_file(self, index): return None
-    def resumable_segments(self, *args): return None
-    def begin_part(self, *args): pass
-    def update_segment(self, *args): pass
-    def complete(self, *args): pass
-    def all_done(self): return False
-    def save(self, force=False): pass
 
 
 def _write_all(f, data):
@@ -335,6 +314,10 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
     # A Range request tells whether the server supports segmented downloads.
     response = requests.get(link, stream=True, timeout=config["timeout"],
                             headers={**HEADERS, "Range": "bytes=0-"})
+    if response.status_code in (401, 403, 404, 410) or \
+            response.headers.get("Content-Type", "").startswith("text/html"):
+        response.close()
+        raise LinkExpired()
     if response.status_code not in (200, 206):
         response.close()
         return False, f"HTTP {response.status_code}"
@@ -419,14 +402,24 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
     return True, f"{filename} [dim]({size_mb:.1f} MB em {elapsed:.0f}s)[/]"
 
 
-def _download_part(link, dest_folder, index, config, ui, tracker):
+def _attempt(index, dest_folder, config, ui, tracker):
+    """One try at a part, getting a fresh link if the saved one expired."""
+    for refresh in (False, True):
+        link = _download_url(tracker, index, refresh)
+        if not link:
+            return False, "não foi possível capturar o link"
+        try:
+            return _download_once(link, dest_folder, index, config, ui, tracker)
+        except LinkExpired:
+            pass
+    return False, "link recusado pelo servidor"
+
+
+def _download_part(index, dest_folder, config, ui, tracker):
     already = tracker.completed_file(index)
     if already:
         ui.skip_part(index, *already)
         return True
-    if not link:
-        ui.finish_part(index, False, "[red]falhou:[/] link de download não capturado")
-        return False
 
     message = "erro desconhecido"
     for attempt in range(config["retries"] + 1):
@@ -435,8 +428,9 @@ def _download_part(link, dest_folder, index, config, ui, tracker):
                                  f"{config['retries'] + 1} ({message})")
             if ui.cancel.wait(min(2 ** attempt, 30)):
                 raise DownloadCancelled()
+        ui.check_cancel()
         try:
-            ok, message = _download_once(link, dest_folder, index, config, ui, tracker)
+            ok, message = _attempt(index, dest_folder, config, ui, tracker)
         except DownloadCancelled:
             raise
         except Exception as e:
@@ -452,26 +446,29 @@ def _download_part(link, dest_folder, index, config, ui, tracker):
     return False
 
 
-def _run_parts(jobs, config):
-    """Downloads (index, link) jobs. Returns (results, tracker); results is
-    None if cancelled."""
-    tracker = ResumeTracker.load() or _NoTracker()
-    if tracker.dest_folder:
-        # Partial files live in the original download folder.
-        config = {**config, "dest_folder": tracker.dest_folder}
+def download_files(config=None, indices=None):
+    """Downloads the pending download's parts (all, or only 'indices').
+    Returns True if all of them finished."""
+    tracker = ResumeTracker.load()
+    if not tracker:
+        print("Nenhum download pendente.")
+        return False
+    config = {**(config or load_config()), "dest_folder": tracker.dest_folder}
     dest_folder = config["dest_folder"]
     os.makedirs(dest_folder, exist_ok=True)
 
+    if indices is None:
+        indices = range(tracker.part_count())
+    indices = list(indices)
     done, sizes = tracker.initial_progress()
-    wanted = {index for index, _ in jobs}
-    done = {i: b for i, b in done.items() if i in wanted}
-    sizes = {i: b for i, b in sizes.items() if i in wanted}
+    done = {i: b for i, b in done.items() if i in indices}
+    sizes = {i: b for i, b in sizes.items() if i in indices}
 
-    with DownloadUI(len(jobs), config, done, sizes) as ui:
+    with DownloadUI(len(indices), config, done, sizes) as ui:
         executor = ThreadPoolExecutor(max_workers=config["parallel_parts"])
-        futures = [executor.submit(_download_part, link, dest_folder, index,
-                                   config, ui, tracker)
-                   for index, link in jobs]
+        futures = [executor.submit(_download_part, index, dest_folder, config,
+                                   ui, tracker)
+                   for index in indices]
         try:
             # Short waits so Ctrl+C works on Windows.
             while not all(f.done() for f in futures):
@@ -485,46 +482,13 @@ def _run_parts(jobs, config):
     if tracker.all_done():
         delete_state()
     if ui.cancel.is_set():
-        return None, tracker
-    return [f.result() for f in futures], tracker
-
-
-def download_file(link, dest_folder=None, index=0, config=None):
-    config = dict(config or load_config())
-    if dest_folder:
-        config["dest_folder"] = dest_folder
-    results, _ = _run_parts([(index, link)], config)
-    return bool(results and results[0])
-
-
-def download_files(config=None):
-    """Downloads every part in links.json. Returns True if all finished."""
-    config = config or load_config()
-    with open('links.json', 'r', encoding='utf-8') as json_file:
-        data = json.load(json_file)
-
-    links_list = data.get('links', [])
-    if not links_list:
-        print("Nenhum link encontrado no arquivo JSON.")
+        print("Download pausado. Abra o programa de novo e escolha "
+              "retomar para continuar de onde parou.")
         return False
 
-    results, tracker = _run_parts(list(enumerate(links_list)), config)
-    resumable = not isinstance(tracker, _NoTracker)
-    if results is None:
-        if resumable:
-            print("Download pausado. Abra o programa de novo e escolha "
-                  "retomar para continuar de onde parou.")
-        else:
-            print("Os arquivos já baixados foram mantidos; as partes "
-                  f"incompletas ficaram como '*{TEMP_SUFFIX}'.")
-        return False
-
-    successes = sum(1 for r in results if r)
-    total = len(results)
-    if successes == total:
-        return True
-
-    print(f"{total - successes} parte(s) falharam — use a opção de "
-          "tratamento de erro para tentar novamente"
-          + (", ou retome o download depois." if resumable else "."))
-    return False
+    results = [f.result() for f in futures]
+    failed = results.count(False)
+    if failed:
+        print(f"{failed} parte(s) falharam — use a opção de tratamento de "
+              "erro para tentar novamente, ou retome o download depois.")
+    return not failed
