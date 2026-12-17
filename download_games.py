@@ -391,6 +391,22 @@ def _split_range(start, end, config):
              start + i * seg] for i in range(conns)]
 
 
+def _rebalance(segments, config):
+    """Splits the biggest unfinished segments until the configured number of
+    connections is busy, so a resumed part isn't stuck with fewer of them."""
+    segments = [list(s) for s in segments]
+    while True:
+        active = [s for s in segments if s[2] <= s[1]]
+        if len(active) >= config["connections_per_part"]:
+            return segments
+        biggest = max(active, key=lambda s: s[1] - s[2] + 1, default=None)
+        if not biggest or biggest[1] - biggest[2] + 1 < 2 * MIN_SEGMENT_SIZE:
+            return segments
+        middle = biggest[2] + (biggest[1] - biggest[2] + 1) // 2
+        segments.append([middle, biggest[1], middle])
+        biggest[1] = middle - 1
+
+
 def _adopt_partial_file(file_path, temp_path, total, config):
     """Older versions wrote parts sequentially under their final name, so a
     file shorter than expected is a valid prefix that can be continued."""
@@ -456,6 +472,10 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
     if segments:
         response.close()
         response = None
+        rebalanced = _rebalance(segments, config)
+        if len(rebalanced) != len(segments):
+            segments = rebalanced
+            tracker.begin_part(index, filename, total, segments)
         done = sum(pos - start for start, _end, pos in segments)
         active = sum(1 for _s, end, pos in segments if pos <= end)
         monitor.set_state((index, -1), None)
