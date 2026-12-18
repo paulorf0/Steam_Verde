@@ -272,6 +272,32 @@ def _write_all(f, data):
         view = view[written:]
 
 
+def _open_write_through(path):
+    """Each write returns only once it reached the disk, so a slow disk makes
+    the connections wait instead of piling gigabytes in the Windows cache,
+    whose later flush freezes the whole system for a minute."""
+    if os.name != "nt":
+        return open(path, "r+b", buffering=0)
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    GENERIC_READ, GENERIC_WRITE = 0x80000000, 0x40000000
+    FILE_SHARE_READ, OPEN_EXISTING = 0x1, 3
+    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_WRITE_THROUGH = 0x80, 0x80000000
+    handle = kernel32.CreateFileW(os.path.abspath(path), GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ, None, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+    return os.fdopen(fd, "r+b", buffering=0)
+
+
 def _missing_blocks(have, total):
     """Splits the bytes not in 'have' into [start, end) blocks, in file order."""
     blocks, pos = [], 0
@@ -616,7 +642,7 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
                  "retomando" if done else "iniciando", filename, done / 1048576,
                  total / 1048576, len(blocks), conns)
         job = _BlockDownload(link, blocks, index, config, ui, tracker, conns)
-        with open(temp_path, "r+b", buffering=0) as f:
+        with _open_write_through(temp_path) as f:
             ok = job.run(f)
         _learned_connections = job.useful_connections()
         if not ok:
