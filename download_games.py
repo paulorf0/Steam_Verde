@@ -1,6 +1,7 @@
 from bs4 import BeautifulSoup
 import requests
 import json
+import heapq
 import re
 import os
 import threading
@@ -206,53 +207,7 @@ class LinkExpired(Exception):
     pass
 
 
-class _AutoSpeed:
-    """Raises the speed limit while the disk keeps up and cuts it as soon as
-    writes start to queue up (AIMD, like TCP congestion control)."""
-    INTERVAL = 2.0
-    START, MIN, STEP = 20.0, 3.0, 3.0
-    SLOW_SYNC, FAST_SYNC, SLOW_WRITE, MAX_WAIT = 4.0, 1.5, 1.0, 2.0
-    COOLDOWN = 10.0
-
-    def __init__(self, limiter, cap, ui):
-        self.limiter, self.ui = limiter, ui
-        self.cap = cap or 1000.0
-        self.rate = min(self.START, self.cap)
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="auto-speed", daemon=True)
-
-    def start(self):
-        self._apply()
-        self._thread.start()
-
-    def stop(self):
-        self._stop.set()
-        self._thread.join(timeout=3)
-
-    def _apply(self):
-        self.limiter.set_rate(self.rate)
-        self.ui.set_rate_note(f"auto {self.rate:.0f} MB/s")
-
-    def _run(self):
-        hold_until = 0.0
-        monitor.take_control_stats()
-        while not self._stop.wait(self.INTERVAL):
-            nbytes, write_max, sync_max, waiting = monitor.take_control_stats()
-            speed = nbytes / self.INTERVAL / 1048576
-            now = time.monotonic()
-            if (sync_max > self.SLOW_SYNC or write_max > self.SLOW_WRITE
-                    or waiting > self.MAX_WAIT):
-                new = max(self.MIN, self.rate * 0.6)
-                if new < self.rate:
-                    log.info("velocidade automática: disco sobrecarregado (confirmação %.1fs, "
-                             "escrita %.1fs, esperando %.1fs) -> %.0f MB/s",
-                             sync_max, write_max, waiting, new)
-                self.rate, hold_until = new, now + self.COOLDOWN
-            elif (now >= hold_until and sync_max < self.FAST_SYNC
-                    and speed >= self.rate * 0.85 and self.rate < self.cap):
-                # Only grow while the limit is what holds the download back.
-                self.rate = min(self.cap, self.rate + self.STEP)
-            self._apply()
+EXPIRED_STATUS = (401, 403, 404, 410)
 
 
 def _download_url(tracker, index, refresh=False):
@@ -272,11 +227,15 @@ def _download_url(tracker, index, refresh=False):
     return url
 
 
-MIN_SEGMENT_SIZE = 1024 * 1024
 TEMP_SUFFIX = ".baixando"
-# Waiting for the disk every few MB keeps Windows from piling up a write
-# backlog bigger than the disk can absorb, which freezes the whole system.
-SYNC_EVERY = 32 * 1024 * 1024
+BLOCK_SIZE = 8 * 1024 * 1024
+HEAD_STALL = 15.0   # seconds before the block holding back the writes is fetched again
+ADAPT_EVERY = 3.0   # seconds between connection count checks
+MIN_GAIN = 0.10     # speed gain needed to keep opening connections
+WRITER = -2
+
+# Connection count that worked on the previous part of this session.
+_learned_connections = None
 
 
 class _RateLimiter:
@@ -284,10 +243,6 @@ class _RateLimiter:
         self.rate = mb_per_s * 1024 * 1024
         self._lock = threading.Lock()
         self._next = time.monotonic()
-
-    def set_rate(self, mb_per_s):
-        with self._lock:
-            self.rate = mb_per_s * 1024 * 1024
 
     def consume(self, nbytes, cancel):
         if not self.rate:
@@ -303,55 +258,10 @@ class _RateLimiter:
 _limiter = _RateLimiter(0)
 
 
-def _sync(f, key):
-    monitor.set_state(key, "sincronizando")
-    began = time.monotonic()
-    f.flush()
-    os.fsync(f.fileno())
-    elapsed = time.monotonic() - began
-    monitor.record_sync(elapsed)
-    if elapsed > 2:
-        log.warning("parte %d pedaço %d: disco levou %.1fs para confirmar a gravação",
-                    key[0] + 1, key[1], elapsed)
-
-
 def _total_from_content_range(value):
     """'bytes 0-999/12345' -> 12345"""
     m = re.match(r"bytes\s+\d+-\d+/(\d+)", value or "")
     return int(m.group(1)) if m else None
-
-
-def _make_sparse(f):
-    """Without this, writing far into a preallocated file makes NTFS fill
-    everything before it with zeros, stalling the download for seconds."""
-    if os.name != "nt":
-        return True
-    import ctypes
-    import msvcrt
-    from ctypes import wintypes
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.DeviceIoControl.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
-        wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
-    kernel32.DeviceIoControl.restype = wintypes.BOOL
-    FSCTL_SET_SPARSE = 0x900C4
-    returned = wintypes.DWORD()
-    ok = kernel32.DeviceIoControl(msvcrt.get_osfhandle(f.fileno()), FSCTL_SET_SPARSE,
-                                  None, 0, None, 0, ctypes.byref(returned), None)
-    if not ok:
-        log.warning("não foi possível marcar %s como sparse (erro %d)",
-                    f.name, ctypes.get_last_error())
-    return bool(ok)
-
-
-def _preallocate(path, total, mode):
-    with open(path, mode) as f:
-        sparse = _make_sparse(f)
-        # truncate() fills the new space with zeros on Windows (95s for 2 GB);
-        # writing the last byte of a sparse file is instant.
-        f.seek(total - 1)
-        f.write(b"\0")
-    return sparse
 
 
 def _write_all(f, data):
@@ -362,106 +272,252 @@ def _write_all(f, data):
         view = view[written:]
 
 
-def _download_segment(link, temp_path, seg_index, segment, config, ui, index,
-                      tracker, response=None):
-    """Downloads bytes pos..end of a segment into the temp file, retrying
-    from where it stopped and persisting the position for later resumes."""
-    start, end, pos = segment
-    chunk = config["chunk_kb"] * 1024
-    key = (index, seg_index)
-    try:
-        for attempt in range(config["retries"] + 1):
-            if pos > end:
-                return True
-            try:
-                if response is None:
-                    monitor.set_state(key, "conectando")
-                    headers = {**HEADERS, "Range": f"bytes={pos}-{end}"}
-                    response = requests.get(link, stream=True, headers=headers,
-                                            timeout=config["timeout"])
-                    if response.status_code != 206:
-                        raise IOError(f"HTTP {response.status_code}")
-                # Unbuffered, so the saved position never runs ahead of the disk.
-                with open(temp_path, "r+b", buffering=0) as f:
-                    f.seek(pos)
-                    chunks = response.iter_content(chunk_size=chunk)
-                    unsynced = 0
-                    while pos <= end:
-                        monitor.set_state(key, "rede")
-                        data = next(chunks, None)
-                        if data is None:
-                            break
-                        ui.check_cancel()
-                        if not data:
-                            continue
-                        data = data[:end - pos + 1]
-                        monitor.set_state(key, "disco")
-                        began = time.monotonic()
-                        _write_all(f, data)
-                        monitor.record_write(len(data), time.monotonic() - began, key)
-                        unsynced += len(data)
-                        if unsynced >= SYNC_EVERY:
-                            _sync(f, key)
-                            unsynced = 0
-                        pos += len(data)
-                        monitor.set_state(key, "limite")
-                        _limiter.consume(len(data), ui.cancel)
-                        monitor.set_state(key, "estado")
-                        tracker.update_segment(index, seg_index, pos)
-                        ui.advance(index, len(data))
-                if pos <= end:
-                    log.warning("parte %d pedaço %d: conexão terminou antes do fim "
-                                "(faltam %.1f MB)", index + 1, seg_index,
-                                (end - pos + 1) / 1048576)
-            except DownloadCancelled:
-                raise
-            except Exception as e:
-                log.warning("parte %d pedaço %d: erro na tentativa %d: %r",
-                            index + 1, seg_index, attempt + 1, e)
-                if attempt < config["retries"]:
-                    ui.set_status(index, f"[yellow]reconectando pedaço "
-                                         f"({attempt + 1}/{config['retries']})")
+def _missing_blocks(have, total):
+    """Splits the bytes not in 'have' into [start, end) blocks, in file order."""
+    blocks, pos = [], 0
+    for start, end in sorted(have) + [[total, total]]:
+        while pos < start:
+            blocks.append((pos, min(start, pos + BLOCK_SIZE)))
+            pos = blocks[-1][1]
+        pos = max(pos, end)
+    return blocks
+
+
+class _BlockDownload:
+    """Fetches the blocks of a part over several connections and writes them
+    strictly in file order from a single thread, like Steam does: the file
+    only grows at its end, so NTFS never zero-fills gaps and the SSD gets one
+    long sequential write. Connections are added while they raise the speed."""
+
+    def __init__(self, link, blocks, index, config, ui, tracker, connections):
+        self.link, self.blocks, self.index = link, blocks, index
+        self.config, self.ui, self.tracker = config, ui, tracker
+        self.initial = connections
+        self.cond = threading.Condition()
+        self.pending = list(range(len(blocks)))  # sorted, so already a heap
+        self.inflight = {}  # block -> (connections fetching it, since)
+        self.ready = {}
+        self.attempts = {}
+        self.next_write = 0
+        self.workers = []
+        self.error = None
+        self.expired = False
+        self.finished = False
+        self.net_bytes = 0
+        self.window_waits = 0
+        self.baseline = None
+        self.frozen = False
+
+    # --- connections ---
+
+    def _stopped(self):
+        return self.finished or self.error or self.expired or self.ui.cancel.is_set()
+
+    def _take(self, key):
+        with self.cond:
+            while not self._stopped():
+                # Blocks wait in memory until written, so stay close to the writer.
+                window = self.next_write + 2 * len(self.workers) + 4
+                if self.pending and self.pending[0] < window:
+                    block = heapq.heappop(self.pending)
+                    break
+                head = self.next_write
+                count, since = self.inflight.get(head, (0, 0))
+                if count == 1 and time.monotonic() - since > HEAD_STALL:
+                    log.warning("parte %d: bloco %d demorando, baixando de novo em paralelo",
+                                self.index + 1, head)
+                    block = head
+                    break
+                if not self.pending and not self.inflight:
+                    return None
+                if self.pending:
+                    self.window_waits += 1
+                    monitor.set_state(key, "aguardando gravação")
                 else:
-                    ui.log(f"[red]  Parte {index + 1:02d}: pedaço {start}-{end} falhou: {e}")
-            finally:
-                if response is not None:
-                    response.close()
-                    response = None
-            if pos > end:
-                return True
-            if attempt < config["retries"] and ui.cancel.wait(min(2 ** (attempt + 1), 10)):
-                raise DownloadCancelled()
-        return False
-    finally:
+                    monitor.set_state(key, "ocioso")
+                self.cond.wait(1)
+            else:
+                return None
+            count, since = self.inflight.get(block, (0, time.monotonic()))
+            self.inflight[block] = (count + 1, since)
+            return block
+
+    def _release(self, block):
+        count, since = self.inflight.pop(block, (1, 0))
+        if count > 1:
+            self.inflight[block] = (count - 1, since)
+
+    def _fetch(self, session, key, block):
+        start, end = self.blocks[block]
+        size = end - start
+        monitor.set_state(key, "conectando")
+        response = session.get(self.link, stream=True, timeout=self.config["timeout"],
+                               headers={**HEADERS, "Range": f"bytes={start}-{end - 1}"})
+        with response:
+            if response.status_code in EXPIRED_STATUS:
+                raise LinkExpired()
+            if response.status_code != 206:
+                raise IOError(f"HTTP {response.status_code}")
+            data = bytearray()
+            chunks = response.iter_content(chunk_size=self.config["chunk_kb"] * 1024)
+            try:
+                while len(data) < size:
+                    monitor.set_state(key, "rede")
+                    piece = next(chunks, None)
+                    if piece is None:
+                        break
+                    self.ui.check_cancel()
+                    piece = piece[:size - len(data)]
+                    data += piece
+                    monitor.record_net(len(piece))
+                    self.ui.advance(self.index, len(piece))
+                    with self.cond:
+                        self.net_bytes += len(piece)
+                    monitor.set_state(key, "limite")
+                    _limiter.consume(len(piece), self.ui.cancel)
+                if len(data) < size:
+                    raise IOError(f"conexão terminou antes do fim ({len(data)}/{size} bytes)")
+            except BaseException:
+                self.ui.advance(self.index, -len(data))
+                raise
+        return data
+
+    def _failed(self, block, error):
+        with self.cond:
+            self._release(block)
+            tries = self.attempts[block] = self.attempts.get(block, 0) + 1
+            log.warning("parte %d: bloco %d falhou (tentativa %d): %r",
+                        self.index + 1, block, tries, error)
+            if tries > self.config["retries"]:
+                self.error = f"bloco {block} falhou: {error}"
+            elif (block >= self.next_write and block not in self.ready
+                    and block not in self.inflight):
+                heapq.heappush(self.pending, block)
+            self.cond.notify_all()
+
+    def _deliver(self, block, data):
+        with self.cond:
+            self._release(block)
+            fresh = block >= self.next_write and block not in self.ready
+            if fresh:
+                self.ready[block] = data
+            self.cond.notify_all()
+        if not fresh:
+            self.ui.advance(self.index, -len(data))
+
+    def _worker(self, wid):
+        key = (self.index, wid)
+        session = requests.Session()
+        try:
+            while True:
+                block = self._take(key)
+                if block is None:
+                    return
+                try:
+                    data = self._fetch(session, key, block)
+                except DownloadCancelled:
+                    return
+                except LinkExpired:
+                    with self.cond:
+                        self.expired = True
+                        self.cond.notify_all()
+                    return
+                except Exception as e:
+                    self._failed(block, e)
+                    if self.ui.cancel.wait(min(2 ** self.attempts.get(block, 1), 10)):
+                        return
+                    continue
+                self._deliver(block, data)
+        finally:
+            session.close()
+            monitor.set_state(key, None)
+
+    def _spawn(self):
+        with self.cond:
+            wid = len(self.workers)
+            thread = threading.Thread(target=self._worker, args=(wid,), daemon=True,
+                                      name=f"p{self.index + 1}.{wid}")
+            self.workers.append(thread)
+        thread.start()
+
+    def _adapt(self, elapsed):
+        """Opens one more connection while the last one raised the speed by
+        MIN_GAIN, the same rule Steam uses to add download connections."""
+        with self.cond:
+            nbytes, self.net_bytes = self.net_bytes, 0
+            disk_bound, self.window_waits = self.window_waits > 0, 0
+            remaining = len(self.pending)
+        speed = nbytes / elapsed
+        limited = _limiter.rate and speed >= _limiter.rate * 0.85
+        count = len(self.workers)
+        if (self.frozen or disk_bound or limited or remaining < count
+                or count >= self.config["max_connections"]):
+            return
+        if self.baseline is not None and speed < self.baseline * (1 + MIN_GAIN):
+            self.frozen = True
+            log.info("parte %d: %d conexões não aumentaram a velocidade (%.1f MB/s), mantendo",
+                     self.index + 1, count, speed / 1048576)
+            return
+        self.baseline = speed
+        self._spawn()
+        log.info("parte %d: %.1f MB/s, abrindo a conexão %d",
+                 self.index + 1, speed / 1048576, count + 1)
+        self.ui.set_status(self.index, f"{count + 1} conexões")
+
+    def useful_connections(self):
+        return len(self.workers) - 1 if self.frozen else len(self.workers)
+
+    # --- writer ---
+
+    def _write_next(self, f, data):
+        start, end = self.blocks[self.next_write]
+        key = (self.index, WRITER)
+        monitor.set_state(key, "disco")
+        began = time.monotonic()
+        f.seek(start)
+        _write_all(f, data)
+        monitor.record_write(len(data), time.monotonic() - began, self.index)
         monitor.set_state(key, None)
+        with self.cond:
+            self.next_write += 1
+            self.cond.notify_all()
+        self.tracker.mark_written(self.index, start, end)
+
+    def run(self, f):
+        """Returns True when every block is written, False on failure."""
+        for _ in range(min(self.initial, len(self.blocks))):
+            self._spawn()
+        adapt_at = time.monotonic()
+        try:
+            while self.next_write < len(self.blocks):
+                with self.cond:
+                    if self.next_write not in self.ready and not self._stopped():
+                        self.cond.wait(0.5)
+                    data = self.ready.pop(self.next_write, None)
+                    if (data is None and not self._stopped()
+                            and not any(t.is_alive() for t in self.workers)):
+                        self.error = "todas as conexões encerraram"
+                self.ui.check_cancel()
+                if self.expired:
+                    raise LinkExpired()
+                if self.error:
+                    return False
+                if data is not None:
+                    self._write_next(f, data)
+                now = time.monotonic()
+                if now - adapt_at >= ADAPT_EVERY:
+                    self._adapt(now - adapt_at)
+                    adapt_at = now
+            return True
+        finally:
+            with self.cond:
+                self.finished = True
+                self.cond.notify_all()
+            for thread in self.workers:
+                thread.join(timeout=2)
 
 
-def _split_range(start, end, config):
-    """Splits [start, end] into [seg_start, seg_end, pos] segments."""
-    size = end - start + 1
-    conns = max(1, min(config["connections_per_part"], size // MIN_SEGMENT_SIZE))
-    seg = size // conns
-    return [[start + i * seg, end if i == conns - 1 else start + (i + 1) * seg - 1,
-             start + i * seg] for i in range(conns)]
-
-
-def _rebalance(segments, config):
-    """Splits the biggest unfinished segments until the configured number of
-    connections is busy, so a resumed part isn't stuck with fewer of them."""
-    segments = [list(s) for s in segments]
-    while True:
-        active = [s for s in segments if s[2] <= s[1]]
-        if len(active) >= config["connections_per_part"]:
-            return segments
-        biggest = max(active, key=lambda s: s[1] - s[2] + 1, default=None)
-        if not biggest or biggest[1] - biggest[2] + 1 < 2 * MIN_SEGMENT_SIZE:
-            return segments
-        middle = biggest[2] + (biggest[1] - biggest[2] + 1) // 2
-        segments.append([middle, biggest[1], middle])
-        biggest[1] = middle - 1
-
-
-def _adopt_partial_file(file_path, temp_path, total, config):
+def _adopt_partial_file(file_path, temp_path, total):
     """Older versions wrote parts sequentially under their final name, so a
     file shorter than expected is a valid prefix that can be continued."""
     if os.path.exists(temp_path) or not os.path.exists(file_path):
@@ -470,20 +526,37 @@ def _adopt_partial_file(file_path, temp_path, total, config):
     if not 0 < have < total:
         return None
     os.replace(file_path, temp_path)
-    _preallocate(temp_path, total, "r+b")
     log.info("%s: arquivo parcial da versão antiga reaproveitado (%.1f MB)",
              os.path.basename(file_path), have / 1048576)
-    return [[0, have - 1, have]] + _split_range(have, total - 1, config)
+    return [[0, have]]
+
+
+def _download_stream(response, temp_path, total, index, config, ui):
+    """Servers without Range support: one connection, not resumable."""
+    downloaded = 0
+    with response, open(temp_path, "wb") as f:
+        for data in response.iter_content(chunk_size=config["chunk_kb"] * 1024):
+            ui.check_cancel()
+            if data:
+                monitor.record_net(len(data))
+                began = time.monotonic()
+                f.write(data)
+                monitor.record_write(len(data), time.monotonic() - began, index)
+                downloaded += len(data)
+                _limiter.consume(len(data), ui.cancel)
+                ui.advance(index, len(data))
+    return not total or downloaded >= total
 
 
 def _download_once(link, dest_folder, index, config, ui, tracker):
     """One attempt at a part. Returns (ok, message); ok is None when the part
     already exists (message is then the filename)."""
+    global _learned_connections
     _starting(index, ui, "conectando")
     # A Range request tells whether the server supports segmented downloads.
     response = requests.get(link, stream=True, timeout=config["timeout"],
                             headers={**HEADERS, "Range": "bytes=0-"})
-    if response.status_code in (401, 403, 404, 410) or \
+    if response.status_code in EXPIRED_STATUS or \
             response.headers.get("Content-Type", "").startswith("text/html"):
         response.close()
         raise LinkExpired()
@@ -514,74 +587,42 @@ def _download_once(link, dest_folder, index, config, ui, tracker):
         return None, filename
 
     began = time.time()
-    _starting(index, ui, "criando arquivo")
-    segments = None
-    if ranged and total:
-        segments = tracker.resumable_segments(index, filename, total, temp_path)
-        if segments is None:
-            segments = _adopt_partial_file(file_path, temp_path, total, config)
-            if segments:
-                tracker.begin_part(index, filename, total, segments)
-
-    if segments:
-        response.close()
-        response = None
-        rebalanced = _rebalance(segments, config)
-        if len(rebalanced) != len(segments):
-            segments = rebalanced
-            tracker.begin_part(index, filename, total, segments)
-        done = sum(pos - start for start, _end, pos in segments)
-        active = sum(1 for _s, end, pos in segments if pos <= end)
-        monitor.set_state((index, -1), None)
-        ui.start_part(index, filename, total, f"{active}x · retomando", done)
-        log.info("parte %d: retomando %s (%.1f/%.1f MB, %d conexões)", index + 1,
-                 filename, done / 1048576, total / 1048576, active)
-    elif ranged and total:
-        segments = _split_range(0, total - 1, config)
-        sparse = _preallocate(temp_path, total, "wb")
-        tracker.begin_part(index, filename, total, segments)
-        monitor.set_state((index, -1), None)
-        ui.start_part(index, filename, total, f"{len(segments)}x", 0)
-        log.info("parte %d: iniciando %s (%.1f MB, %d conexões, sparse=%s)", index + 1,
-                 filename, total / 1048576, len(segments), sparse)
-    else:
-        segments = None  # no Range support: single connection, not resumable
+    if not (ranged and total):
         tracker.begin_part(index, filename, total, [])
         monitor.set_state((index, -1), None)
-        ui.start_part(index, filename, total, "1x", 0)
+        ui.start_part(index, filename, total, "1 conexão", 0)
         log.info("parte %d: iniciando %s sem suporte a Range (HTTP %d)", index + 1,
                  filename, response.status_code)
-
-    if segments is None:
-        downloaded = 0
-        try:
-            with open(temp_path, "wb") as f:
-                for data in response.iter_content(chunk_size=config["chunk_kb"] * 1024):
-                    ui.check_cancel()
-                    if data:
-                        began_write = time.monotonic()
-                        f.write(data)
-                        monitor.record_write(len(data), time.monotonic() - began_write,
-                                             (index, 0))
-                        downloaded += len(data)
-                        if downloaded % SYNC_EVERY < len(data):
-                            _sync(f, (index, 0))
-                        _limiter.consume(len(data), ui.cancel)
-                        ui.advance(index, len(data))
-        finally:
-            response.close()
-        if total and downloaded < total:
-            return False, f"incompleta ({downloaded}/{total} bytes)"
+        if not _download_stream(response, temp_path, total, index, config, ui):
+            return False, "incompleta"
     else:
-        with ThreadPoolExecutor(max_workers=len(segments)) as executor:
-            # On a fresh download the open bytes=0- response feeds segment 0.
-            futures = [executor.submit(_download_segment, link, temp_path, i,
-                                       seg, config, ui, index, tracker,
-                                       response if i == 0 else None)
-                       for i, seg in enumerate(segments)]
-            results = [f.result() for f in futures]
-        if not all(results):
-            return False, "incompleta: algum pedaço falhou"
+        response.close()
+        _starting(index, ui, "abrindo arquivo")
+        have = tracker.resumable_ranges(index, filename, total, temp_path)
+        if have is None:
+            have = _adopt_partial_file(file_path, temp_path, total)
+        if have is None:
+            have = []
+            open(temp_path, "wb").close()
+        tracker.begin_part(index, filename, total, have)
+        blocks = _missing_blocks(have, total)
+        done = sum(end - start for start, end in have)
+        conns = max(1, min(_learned_connections or config["connections_per_part"],
+                           config["max_connections"]))
+        monitor.set_state((index, -1), None)
+        ui.start_part(index, filename, total,
+                      f"{conns} conexões" + (" · retomando" if done else ""), done)
+        log.info("parte %d: %s %s (%.1f/%.1f MB, %d blocos, %d conexões)", index + 1,
+                 "retomando" if done else "iniciando", filename, done / 1048576,
+                 total / 1048576, len(blocks), conns)
+        job = _BlockDownload(link, blocks, index, config, ui, tracker, conns)
+        with open(temp_path, "r+b", buffering=0) as f:
+            ok = job.run(f)
+        _learned_connections = job.useful_connections()
+        if not ok:
+            return False, job.error
+        if os.path.getsize(temp_path) != total:
+            return False, "tamanho final diferente do esperado"
 
     os.replace(temp_path, file_path)
     tracker.complete(index, filename, os.path.getsize(file_path))
@@ -666,15 +707,11 @@ def download_files(config=None, indices=None):
 
     global _limiter
     _limiter = _RateLimiter(config.get("speed_limit_mb", 0))
-    auto = None
     setup_logging()
     log.info("=== download iniciado: %d parte(s) · config %s", len(indices), config)
     with DownloadUI(len(indices), config, done, sizes) as ui:
         monitor.on_stall = ui.set_warning
         monitor.start()
-        if config.get("auto_speed"):
-            auto = _AutoSpeed(_limiter, config.get("speed_limit_mb", 0), ui)
-            auto.start()
         executor = ThreadPoolExecutor(max_workers=config["parallel_parts"])
         futures = [executor.submit(_download_part, index, dest_folder, config,
                                    ui, tracker)
@@ -688,8 +725,6 @@ def download_files(config=None, indices=None):
             log.info("Ctrl+C: pausando")
             ui.log("[yellow]Cancelando... aguardando as conexões fecharem.")
         executor.shutdown(wait=True, cancel_futures=True)
-        if auto:
-            auto.stop()
         monitor.stop()
         tracker.save(force=True)
 

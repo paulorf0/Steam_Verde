@@ -1,8 +1,8 @@
 """Download state persisted to disk so an interrupted download can be resumed.
 
 Stores the FuckingFast page of each part, its last resolved download URL
-(re-resolved when it expires) and, for segmented downloads, how far each
-segment was written into the temp file.
+(re-resolved when it expires) and which byte ranges of the temp file are
+already written.
 """
 import json
 import os
@@ -48,7 +48,7 @@ def create_state(game_link, game_name, page_links, dest_folder):
         "started_at": datetime.now().strftime("%d/%m/%Y %H:%M"),
         "parts": [
             {"page": page, "url": None, "file": None, "size": None,
-             "done": False, "segments": []}
+             "done": False, "have": []}
             for page in page_links
         ],
     }
@@ -56,10 +56,27 @@ def create_state(game_link, game_name, page_links, dest_folder):
     return state
 
 
+def _ranges(part):
+    """Written [start, end) ranges; older versions saved [start, end, pos] segments."""
+    if "have" in part:
+        return [list(r) for r in part["have"]]
+    return [[start, pos] for start, _end, pos in part.get("segments", []) if pos > start]
+
+
+def _add_range(ranges, start, end):
+    merged = []
+    for s, e in sorted(ranges + [[start, end]]):
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return merged
+
+
 def part_bytes_done(part):
     if part["done"]:
         return part["size"] or 0
-    return sum(pos - start for start, _end, pos in part["segments"])
+    return sum(end - start for start, end in _ranges(part))
 
 
 def summarize(state):
@@ -123,31 +140,35 @@ class ResumeTracker:
             return part["file"], part["size"]
         return None
 
-    def resumable_segments(self, index, filename, total, temp_path):
-        """Saved segments, if the temp file still matches them; else None."""
+    def resumable_ranges(self, index, filename, total, temp_path):
+        """Written ranges, if the temp file still holds them; else None."""
         part = self._part(index)
-        if (not part or part["done"] or not part["segments"]
-                or part["file"] != filename or part["size"] != total):
+        if not part or part["done"] or part["file"] != filename or part["size"] != total:
             return None
-        if not os.path.exists(temp_path) or os.path.getsize(temp_path) != total:
+        ranges = _ranges(part)
+        if not ranges or not os.path.exists(temp_path):
             return None
-        return [list(seg) for seg in part["segments"]]
+        size = os.path.getsize(temp_path)
+        if size > total or size < max(end for _start, end in ranges):
+            return None
+        return ranges
 
-    def begin_part(self, index, filename, total, segments):
+    def begin_part(self, index, filename, total, have):
         part = self._part(index)
         if not part:
             return
         with self._lock:
+            part.pop("segments", None)
             part.update(file=filename, size=total, done=False,
-                        segments=[list(s) for s in segments])
+                        have=[list(r) for r in have])
         self.save(force=True)
 
-    def update_segment(self, index, seg_index, pos):
+    def mark_written(self, index, start, end):
         part = self._part(index)
         if not part:
             return
         with self._lock:
-            part["segments"][seg_index][2] = pos
+            part["have"] = _add_range(part["have"], start, end)
         self.save()
 
     def complete(self, index, filename, size):
@@ -155,7 +176,8 @@ class ResumeTracker:
         if not part:
             return
         with self._lock:
-            part.update(file=filename, size=size, done=True, segments=[])
+            part.pop("segments", None)
+            part.update(file=filename, size=size, done=True, have=[])
         self.save(force=True)
 
     def verify(self):
@@ -165,7 +187,8 @@ class ResumeTracker:
         for i, part in enumerate(self.state["parts"]):
             if part["done"] and not self.completed_file(i):
                 with self._lock:
-                    part.update(done=False, segments=[])
+                    part.pop("segments", None)
+                    part.update(done=False, have=[])
                 broken.append(i)
         if broken:
             self.save(force=True)

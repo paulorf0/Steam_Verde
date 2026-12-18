@@ -4,10 +4,12 @@ CONFIG_FILE = "config.json"
 
 # key: (label, default, min, max, description)
 NUMERIC_OPTIONS = {
-    "parallel_parts": ("Partes baixadas ao mesmo tempo", 2, 1, 16,
+    "parallel_parts": ("Partes baixadas ao mesmo tempo", 1, 1, 16,
                        "quantos arquivos .rar são baixados em paralelo"),
-    "connections_per_part": ("Threads (conexões) por parte", 4, 1, 16,
-                             "divide cada parte em pedaços baixados em paralelo"),
+    "connections_per_part": ("Conexões iniciais por parte", 4, 1, 32,
+                             "o programa abre mais sozinho enquanto a velocidade subir"),
+    "max_connections": ("Máximo de conexões por parte", 12, 1, 32,
+                        "teto do ajuste automático de conexões"),
     "retries": ("Tentativas em caso de falha", 3, 0, 10,
                 "quantas vezes tentar de novo uma parte/pedaço que falhou"),
     "timeout": ("Timeout de conexão (s)", 30, 5, 300,
@@ -15,13 +17,12 @@ NUMERIC_OPTIONS = {
     "chunk_kb": ("Tamanho do bloco de leitura (KB)", 64, 16, 4096,
                  "quanto é lido da rede por vez antes de gravar no disco"),
     "speed_limit_mb": ("Limite de velocidade (MB/s, 0 = sem)", 0, 0, 1000,
-                       "velocidade máxima total; no modo automático é o teto"),
+                       "velocidade máxima total"),
 }
 
 DEFAULTS = {key: opt[1] for key, opt in NUMERIC_OPTIONS.items()}
 DEFAULTS["dest_folder"] = "downloads"
 DEFAULTS["skip_existing"] = True
-DEFAULTS["auto_speed"] = True
 
 
 def load_config():
@@ -41,7 +42,6 @@ def load_config():
     if not isinstance(config["dest_folder"], str) or not config["dest_folder"].strip():
         config["dest_folder"] = DEFAULTS["dest_folder"]
     config["skip_existing"] = bool(config["skip_existing"])
-    config["auto_speed"] = bool(config["auto_speed"])
     return config
 
 
@@ -63,8 +63,6 @@ def _show(config, total_parts):
     print(f"  {n + 1}. {'Pasta de destino':<36} {config['dest_folder']}")
     skip = "Sim" if config["skip_existing"] else "Não"
     print(f"  {n + 2}. {'Pular partes já baixadas':<36} {skip}")
-    auto = "Sim" if config["auto_speed"] else "Não"
-    print(f"  {n + 3}. {'Velocidade automática (pelo disco)':<36} {auto}")
     print("-" * 56)
     print("  Enter = iniciar download · r = restaurar padrões · c = cancelar")
 
@@ -112,7 +110,5 @@ def configure_download(total_parts=None):
                 config["dest_folder"] = folder
         elif num == len(keys) + 2:
             config["skip_existing"] = not config["skip_existing"]
-        elif num == len(keys) + 3:
-            config["auto_speed"] = not config["auto_speed"]
         else:
             print("Opção fora do intervalo.")

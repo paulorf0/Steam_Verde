@@ -39,13 +39,11 @@ class Monitor:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._states = {}  # (part, segment) -> (state, since)
-        self._bytes = 0
+        self._states = {}  # (part, connection) -> (state, since)
+        self._net_bytes = 0
         self._write_time = 0.0
         self._write_max = 0.0
         self._writes = 0
-        # Read and reset by the automatic speed control.
-        self._ctl = {"bytes": 0, "write_max": 0.0, "sync_max": 0.0}
         self._stop = threading.Event()
         self._thread = None
         self.on_stall = None  # callback(text or None) for the UI
@@ -67,32 +65,18 @@ class Monitor:
             else:
                 self._states[key] = (state, time.monotonic())
 
-    def record_write(self, nbytes, seconds, key):
+    def record_net(self, nbytes):
         with self._lock:
-            self._bytes += nbytes
+            self._net_bytes += nbytes
+
+    def record_write(self, nbytes, seconds, part):
+        with self._lock:
             self._write_time += seconds
             self._write_max = max(self._write_max, seconds)
             self._writes += 1
-            self._ctl["bytes"] += nbytes
-            self._ctl["write_max"] = max(self._ctl["write_max"], seconds)
         if seconds >= SLOW_WRITE:
-            log.warning("escrita lenta: parte %s pedaço %s levou %.2fs para gravar %.0f KB",
-                        key[0] + 1, key[1], seconds, nbytes / 1024)
-
-    def record_sync(self, seconds):
-        with self._lock:
-            self._ctl["sync_max"] = max(self._ctl["sync_max"], seconds)
-
-    def take_control_stats(self):
-        """Returns (bytes written, worst write, worst sync, longest current
-        wait on the disk) since the last call."""
-        now = time.monotonic()
-        with self._lock:
-            stats = dict(self._ctl)
-            self._ctl = {"bytes": 0, "write_max": 0.0, "sync_max": 0.0}
-            waiting = [now - t for s, t in self._states.values()
-                       if s in ("disco", "sincronizando", "criando arquivo")]
-        return stats["bytes"], stats["write_max"], stats["sync_max"], max(waiting, default=0.0)
+            log.warning("escrita lenta: parte %d levou %.2fs para gravar %.1f MB",
+                        part + 1, seconds, _mb(nbytes))
 
     def _snapshot(self):
         now = time.monotonic()
@@ -101,7 +85,10 @@ class Monitor:
         return states
 
     def _describe(self, states):
-        return ", ".join(f"p{k[0] + 1}{'' if k[1] < 0 else f'.{k[1]}'}={s} há {age:.1f}s"
+        def name(key):
+            suffix = {-1: "", -2: ".gravação"}.get(key[1], f".{key[1]}")
+            return f"p{key[0] + 1}{suffix}"
+        return ", ".join(f"{name(k)}={s} há {age:.1f}s"
                          for k, (s, age) in sorted(states.items())) or "nenhuma conexão ativa"
 
     def _run(self):
@@ -110,7 +97,7 @@ class Monitor:
         window_start, window_bytes = time.monotonic(), 0
         while not self._stop.wait(1):
             with self._lock:
-                total = self._bytes
+                total = self._net_bytes
             now = time.monotonic()
             if total != last_bytes:
                 if stalled:
